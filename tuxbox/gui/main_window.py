@@ -481,7 +481,7 @@ class TuxBoxConfigWindow(QMainWindow):
             return self.current_profile.modifier_base_actions.get(control_name, "")
 
         # Regular controls: reverse the hex-code mapping back to action string
-        from tuxbox.config_loader import BUTTON_CODES
+        from tuxbox.config_loader import BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
         if control_name not in BUTTON_CODES:
             return ""
 
@@ -497,16 +497,11 @@ class TuxBoxConfigWindow(QMainWindow):
         parts = []
         for event_type, event_code, value in events:
             if event_type == e.EV_KEY and value == 1:
-                # Find KEY_* or BTN_* name for this code
-                for name, code in vars(e).items():
-                    if (name.startswith('KEY_') or name.startswith('BTN_')) and isinstance(code, int) and code == event_code:
-                        parts.append(name)
-                        break
+                if event_code in KEY_CODE_TO_NAME:
+                    parts.append(KEY_CODE_TO_NAME[event_code])
             elif event_type == e.EV_REL:
-                for name, code in vars(e).items():
-                    if name.startswith('REL_') and isinstance(code, int) and code == event_code:
-                        parts.append(f"{name}:{value}")
-                        break
+                if event_code in REL_CODE_TO_NAME:
+                    parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
 
         return "+".join(parts) if parts else ""
 

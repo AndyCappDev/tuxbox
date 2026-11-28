@@ -212,6 +212,37 @@ REL_NAMES = {
     'REL_DIAL': e.REL_DIAL,
 }
 
+# Reverse lookups for turning events back into action strings. Always use these
+# rather than searching evdev.ecodes: several ecodes names share a code (272 is
+# both BTN_LEFT and BTN_MOUSE) and their order varies between evdev builds, so
+# a search can return a name that parse_action() doesn't know. Where names here
+# share a code (KEY_DOT/KEY_PERIOD), the first one listed wins.
+KEY_CODE_TO_NAME = {code: name for name, code in reversed(list(KEY_NAMES.items()))}
+REL_CODE_TO_NAME = {code: name for name, code in reversed(list(REL_NAMES.items()))}
+
+# Names earlier versions wrote to profiles by mistake (#45, #72), mapped to the
+# names they should have been. Accepted when loading, never written.
+LEGACY_KEY_ALIASES = {
+    'BTN_MOUSE': 'BTN_LEFT',
+    'KEY_MIN_INTERESTING': 'KEY_MUTE',
+}
+
+
+def normalize_action(action_str: str) -> str:
+    """Replace legacy key names in an action string with the standard ones
+
+    Use this when loading actions that are kept as text (modifier combos, base
+    actions, double-press actions), so the GUI only ever sees standard names.
+
+    Args:
+        action_str: Action string like 'KEY_LEFTCTRL+BTN_MOUSE'
+
+    Returns:
+        Action string like 'KEY_LEFTCTRL+BTN_LEFT'
+    """
+    parts = [p.strip() for p in action_str.split('+')]
+    return '+'.join(LEGACY_KEY_ALIASES.get(p, p) for p in parts)
+
 
 # Which key TuxBox sends for Ctrl (KEY_LEFTCTRL in mappings). A layout option
 # such as ctrl:swapcaps applies to TuxBox's virtual keyboard too, turning its
@@ -255,7 +286,7 @@ def parse_action(action_str: str) -> List[Tuple[int, int, int]]:
         return events
 
     # Split by + first to handle compound actions like KEY_LEFTCTRL+REL_WHEEL:1
-    parts = [p.strip() for p in action_str.split('+')]
+    parts = normalize_action(action_str).split('+')
 
     for part in parts:
         # Check if this part is a relative event (has : and matches REL_*)
@@ -778,7 +809,7 @@ def parse_modifier_mappings(config: configparser.ConfigParser, section_name: str
             if len(parts) == 2:
                 modifier_name = parts[0].strip()
                 if modifier_name in modifier_buttons:
-                    modifier_base_actions[modifier_name] = value.strip()
+                    modifier_base_actions[modifier_name] = normalize_action(value)
                     logger.debug(f"Found base action for modifier {modifier_name}: {value.strip()}")
 
         # Check for modifier combination: "modifier.control = ACTION"
@@ -795,7 +826,7 @@ def parse_modifier_mappings(config: configparser.ConfigParser, section_name: str
                         logger.error(f"A modifier button cannot be combined with itself")
                         continue
 
-                    modifier_mappings[(modifier_name, control_name)] = value.strip()
+                    modifier_mappings[(modifier_name, control_name)] = normalize_action(value)
                     logger.debug(f"Found modifier combo: {modifier_name}.{control_name} = {value.strip()}")
 
     return modifier_buttons, modifier_mappings, modifier_base_actions

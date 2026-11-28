@@ -12,7 +12,10 @@ from typing import Dict, Optional
 from datetime import datetime
 from evdev import ecodes as e
 
-from tuxbox.config_loader import get_config_path, BUTTON_CODES, Profile, create_button_mapping
+from tuxbox.config_loader import (
+    get_config_path, BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME,
+    Profile, create_button_mapping
+)
 from tuxbox.haptic import HapticStrength, HapticSpeed
 from tuxbox.profile_io import (
     has_profiles_dir, save_profile_to_file, get_profile_filepath,
@@ -104,16 +107,11 @@ def events_to_action_string(events) -> str:
     parts = []
     for event_type, event_code, value in events:
         if event_type == e.EV_KEY and value == 1:  # Key press or mouse button
-            # Find the KEY_ or BTN_ name
-            for name, code in e.__dict__.items():
-                if (name.startswith('KEY_') or name.startswith('BTN_')) and code == event_code:
-                    parts.append(name)
-                    break
+            if event_code in KEY_CODE_TO_NAME:
+                parts.append(KEY_CODE_TO_NAME[event_code])
         elif event_type == e.EV_REL:  # Relative movement
-            # Find the REL_ name
-            for name, code in e.__dict__.items():
-                if name.startswith('REL_') and code == event_code:
-                    return f"{name}:{value}"  # REL events are standalone
+            if event_code in REL_CODE_TO_NAME:
+                return f"{REL_CODE_TO_NAME[event_code]}:{value}"  # REL events are standalone
 
     return "+".join(parts) if parts else "none"
 

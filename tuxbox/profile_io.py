@@ -336,7 +336,7 @@ def load_profile_from_file(filepath: Path):
         Profile object or None if failed
     """
     from .config_loader import (
-        Profile, BUTTON_CODES, parse_action, create_button_mapping,
+        Profile, BUTTON_CODES, parse_action, create_button_mapping, normalize_action,
         get_capabilities_from_mapping, VALID_MODIFIER_BUTTONS,
         INVALID_MODIFIER_CONTROLS
     )
@@ -398,7 +398,7 @@ def load_profile_from_file(filepath: Path):
                 # Check for double-press action: control.double = ACTION
                 if key.endswith('.double'):
                     control_name = key[:-7]  # Remove '.double' suffix
-                    double_press_actions[control_name] = action.strip()
+                    double_press_actions[control_name] = normalize_action(action)
                     continue
 
                 # Check for on-release toggle: control.on_release = true
@@ -454,14 +454,14 @@ def load_profile_from_file(filepath: Path):
                     if len(parts) == 2:
                         modifier_name = parts[0].strip()
                         if modifier_name in modifier_buttons:
-                            modifier_base_actions[modifier_name] = value.strip()
+                            modifier_base_actions[modifier_name] = normalize_action(value)
 
                 elif '.' in key and value.strip() != 'modifier':
                     parts = key.split('.')
                     if len(parts) == 2:
                         modifier_name, control_name = parts[0].strip(), parts[1].strip()
                         if modifier_name in modifier_buttons and control_name != 'base_action':
-                            modifier_mappings[(modifier_name, control_name)] = value.strip()
+                            modifier_mappings[(modifier_name, control_name)] = normalize_action(value)
 
         # Add modifier actions to capabilities
         for action_str in list(modifier_mappings.values()) + list(modifier_base_actions.values()):
@@ -746,7 +746,7 @@ def _get_action_strings_from_mapping(profile) -> Dict[str, str]:
     Returns:
         Dict mapping control name to action string
     """
-    from .config_loader import BUTTON_CODES
+    from .config_loader import BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
     from evdev import ecodes as e
 
     # Reverse lookup: press_code -> control_name
@@ -755,18 +755,6 @@ def _get_action_strings_from_mapping(profile) -> Dict[str, str]:
         if len(codes) == 2:
             press_code = codes[0]
             code_to_control[press_code] = control
-
-    # Key code to name lookup (includes KEY_ and BTN_ codes)
-    key_code_to_name = {}
-    for name, code in vars(e).items():
-        if (name.startswith('KEY_') or name.startswith('BTN_')) and isinstance(code, int):
-            key_code_to_name[code] = name
-
-    # Relative code to name lookup
-    rel_code_to_name = {}
-    for name, code in vars(e).items():
-        if name.startswith('REL_') and isinstance(code, int):
-            rel_code_to_name[code] = name
 
     action_strings = {}
 
@@ -796,11 +784,11 @@ def _get_action_strings_from_mapping(profile) -> Dict[str, str]:
         key_parts = []
         for event_type, event_code, value in events:
             if event_type == e.EV_KEY and value == 1:  # Press only
-                if event_code in key_code_to_name:
-                    key_parts.append(key_code_to_name[event_code])
+                if event_code in KEY_CODE_TO_NAME:
+                    key_parts.append(KEY_CODE_TO_NAME[event_code])
             elif event_type == e.EV_REL:
-                if event_code in rel_code_to_name:
-                    key_parts.append(f"{rel_code_to_name[event_code]}:{value}")
+                if event_code in REL_CODE_TO_NAME:
+                    key_parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
 
         if key_parts:
             action_strings[control] = '+'.join(key_parts)
