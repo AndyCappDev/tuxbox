@@ -99,7 +99,7 @@ def events_to_action_string(events) -> str:
         events: List of (event_type, event_code, value) tuples
 
     Returns:
-        Action string like 'KEY_LEFTCTRL+KEY_C' or 'REL_WHEEL:1'
+        Action string like 'KEY_LEFTCTRL+KEY_C' or 'KEY_LEFTCTRL+REL_WHEEL:1'
     """
     if not events:
         return "none"
@@ -111,7 +111,7 @@ def events_to_action_string(events) -> str:
                 parts.append(KEY_CODE_TO_NAME[event_code])
         elif event_type == e.EV_REL:  # Relative movement
             if event_code in REL_CODE_TO_NAME:
-                return f"{REL_CODE_TO_NAME[event_code]}:{value}"  # REL events are standalone
+                parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
 
     return "+".join(parts) if parts else "none"
 
