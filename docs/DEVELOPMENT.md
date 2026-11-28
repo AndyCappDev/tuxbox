@@ -292,6 +292,9 @@ tuxbox/
 │       ├── KDOTOOL_INFO.md                         # KDE window detection info
 │       ├── LOG_MANAGEMENT.md                       # Logging documentation
 │       └── WINDOWS_BLE_CAPTURE_GUIDE.md            # Windows BLE capture guide
+├── tests/                                          # Automated tests (pytest)
+│   ├── conftest.py                                 # Test setup (temporary home, ecodes choice)
+│   └── test_action_round_trip.py                   # Save and reload tests for bindings
 ├── ble_test_tuxbox.py                             # BLE test script for capturing button codes
 ├── usb_test_tuxbox.py                             # USB test script for capturing button codes
 ├── ble_test_events.py                              # Test script to find TourBox input device
@@ -721,6 +724,22 @@ self.widget.blockSignals(False)
 3. Verify driver uses saved config
 
 ## Testing
+
+### Automated Tests
+
+```bash
+# Install the test and GUI dependencies
+./venv/bin/pip install -e ".[test]"
+./venv/bin/pip install -r tuxbox/gui/requirements.txt
+
+# Run the tests with each of evdev's ecodes modules
+./venv/bin/python -m pytest
+TUXBOX_TEST_ECODES=runtime ./venv/bin/python -m pytest
+```
+
+The tests check that every supported key, mouse button and scroll action survives being saved and reloaded. New entries in `KEY_NAMES` and `REL_NAMES` are covered automatically. evdev's two ecodes modules list names that share a code in different orders, so run the tests with both (evdev 1.8.0 or newer). They need no TourBox or display, and use a temporary home directory so your own configuration isn't touched.
+
+GitHub Actions runs them on every push to `master` and on every pull request (`.github/workflows/tests.yml`).
 
 ### Manual Testing Checklist
 

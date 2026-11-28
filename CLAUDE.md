@@ -31,6 +31,10 @@ systemctl --user stop tuxbox
 systemctl --user restart tuxbox
 journalctl --user -u tuxbox -f
 
+# Automated tests (pip install -e ".[test]" first); run with both ecodes modules
+./venv/bin/python -m pytest
+TUXBOX_TEST_ECODES=runtime ./venv/bin/python -m pytest
+
 # Test scripts
 ./venv/bin/python usb_test_tuxbox.py    # Test USB button codes
 ./venv/bin/python ble_test_tuxbox.py    # Test BLE button codes
