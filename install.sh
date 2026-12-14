@@ -64,7 +64,7 @@ elif command -v apt &> /dev/null; then
     PKG_BLUEZ="bluez"
     PKG_GCC="gcc"
     PKG_PYTHON_DEV="python3-dev"
-    PKG_KERNEL_HEADERS="linux-headers-generic"
+    PKG_KERNEL_HEADERS="linux-libc-dev"
 elif command -v dnf &> /dev/null; then
     PKG_MANAGER="dnf"
     PKG_INSTALL="sudo dnf install"
