@@ -46,7 +46,7 @@ Linux driver for the TourBox Lite, Neo, Elite and Elite Plus by TourBox Tech Inc
 - Build tools for compiling Python packages:
   - **Debian/Ubuntu:** `gcc python3-dev linux-headers-generic libxcb-cursor0`
   - **Fedora/RHEL:** `gcc python3-devel kernel-headers`
-  - **Arch:** `gcc python linux-headers`
+  - **Arch:** `gcc python`
 - Running on Wayland or X11 (for app-specific profiles, X11 requires `xdotool`)
 
 > **Note:** The `install.sh` script will check for these dependencies and tell you what to install if anything is missing.
@@ -267,7 +267,7 @@ sudo apt install gcc python3-dev linux-headers-generic libxcb-cursor0 bluez pyth
 sudo dnf install gcc python3-devel kernel-headers bluez python3-pip
 
 # Arch
-sudo pacman -S gcc python linux-headers bluez python-pip
+sudo pacman -S gcc python bluez python-pip
 ```
 
 Then proceed with installation:

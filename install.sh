@@ -78,7 +78,7 @@ elif command -v pacman &> /dev/null; then
     PKG_BLUEZ="bluez"
     PKG_GCC="gcc"
     PKG_PYTHON_DEV="python"
-    PKG_KERNEL_HEADERS="linux-headers"
+    PKG_KERNEL_HEADERS="linux-api-headers"
 else
     PKG_MANAGER="unknown"
     PKG_INSTALL="# Use your package manager to install:"
