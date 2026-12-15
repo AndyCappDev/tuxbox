@@ -11,7 +11,7 @@ import os
 import configparser
 import logging
 import re
-from typing import Dict, List, Tuple, Optional, Set
+from typing import Dict, List, Tuple, Optional, Set, Union
 from dataclasses import dataclass, field
 from evdev import ecodes as e
 
@@ -273,8 +273,12 @@ def set_ctrl_key(choice: str = DEFAULT_CTRL_KEY):
     _ctrl_keycode = CTRL_KEY_CHOICES.get(choice, CTRL_KEY_CHOICES[DEFAULT_CTRL_KEY])
 
 
-def parse_action(action_str: str) -> List[Tuple[int, int, int]]:
-    """Parse an action string into evdev events
+# Commands carry argv in the code field and never go to uinput.
+ActionEvent = Tuple[int, Union[int, Tuple[str, ...]], int]
+
+
+def parse_action(action_str: str) -> List[ActionEvent]:
+    """Parse an action string into input events or one command
 
     Format examples:
         "KEY_A" -> single key press
@@ -727,7 +731,7 @@ def load_profiles_from_legacy_file(config_path: str) -> List[Profile]:
     return profiles
 
 
-def load_config(config_path: str = None) -> Dict[bytes, List[Tuple[int, int, int]]]:
+def load_config(config_path: str = None) -> Dict[bytes, List[ActionEvent]]:
     """Load button mappings from config file (DEPRECATED - use load_profiles instead)
 
     This function is kept for backward compatibility but will return empty

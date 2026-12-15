@@ -734,17 +734,11 @@ class ProfileManager(QWidget):
                 # Update profile name
                 profile.name = new_name
 
-            elif action == ImportConflictDialog.REPLACE:
-                # Delete existing profile first
-                if not delete_profile(profile.name):
-                    QMessageBox.critical(
-                        self,
-                        _("Import Failed"),
-                        _("Failed to replace existing profile '%s'.") % (profile.name,)
-                    )
-                    return
+            elif get_profile_filepath(profile.name) == get_profile_filepath('default'):
+                QMessageBox.critical(self, _("Import Failed"), _("Cannot replace the default profile."))
+                return
 
-        # Install the profile
+        # The installer replaces the file atomically. Keep the original until then.
         if install_imported_profile(profile):
             # Reload profiles
             from tuxbox.config_loader import load_profiles

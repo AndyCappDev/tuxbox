@@ -698,6 +698,27 @@ def save_haptic_config(profile: Profile) -> bool:
         return False
 
 
+def save_profile_changes(profile, original_name, mappings, *, modifiers_changed, comments_changed):
+    """Write the complete profile once. Legacy configs need separate section updates."""
+    if not profile_exists_in_config(original_name):
+        return create_new_profile(profile, mappings)
+
+    old_name = original_name if original_name != profile.name else None
+    if _using_new_format():
+        _apply_modifications_to_profile(profile, mappings)
+        return save_profile_metadata(profile, old_name)
+
+    if not save_profile_metadata(profile, old_name):
+        return False
+    if modifiers_changed and not save_modifier_config(profile):
+        return False
+    if mappings and not save_profile(profile, mappings):
+        return False
+    if comments_changed and not save_mapping_comments(profile):
+        return False
+    return save_haptic_config(profile)
+
+
 def save_profile_metadata(profile: Profile, old_name: Optional[str] = None) -> bool:
     """Save profile metadata changes (name, window matching rules)
 

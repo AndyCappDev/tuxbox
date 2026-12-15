@@ -126,43 +126,42 @@ def test_launch_is_bounded_nonblocking_and_reaped(monkeypatch):
     from tuxbox import command_action
     entered = threading.Event()
     release = threading.Event()
-    done = threading.Event()
     child = Mock()
     def wait():
         entered.set()
         release.wait(3)
-        done.set()
         return 0
     child.wait.side_effect = wait
     popen = Mock(return_value=child)
     monkeypatch.setattr(command_action.subprocess, 'Popen', popen)
     runner = CommandRunner(limit=1)
-    assert runner.launch(ARGV)
+    worker = runner.launch(ARGV)
     assert entered.wait(1)
     assert not runner.launch(ARGV)
     assert popen.call_args.kwargs['shell'] is False
     assert popen.call_args.args == (ARGV,)
     release.set()
-    assert done.wait(1)
+    worker.join(1)
+    assert not worker.is_alive()
 
 
-def test_missing_program_does_not_consume_slot():
+def test_missing_program_does_not_consume_slot(caplog):
     runner = CommandRunner(limit=1)
-    assert not runner.launch(('/definitely-not-a-real-executable',))
-    assert runner._active == 0
+    for _ in range(2):
+        worker = runner.launch(('/definitely-not-a-real-executable',))
+        worker.join(3)
+        assert not worker.is_alive()
+    assert 'Could not run command executable' in caplog.text
 
 
 def test_real_child_receives_literal_arguments(tmp_path):
-    import time
     result = tmp_path / 'result'
     runner = CommandRunner()
     code = 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])'
-    assert runner.launch((sys.executable, '-c', code, str(result), '$HOME; echo nope'))
-    deadline = time.monotonic() + 3
-    while runner._active and time.monotonic() < deadline:
-        time.sleep(0.01)
+    worker = runner.launch((sys.executable, '-c', code, str(result), '$HOME; echo nope'))
+    worker.join(3)
+    assert not worker.is_alive()
     assert result.read_text() == '$HOME; echo nope'
-    assert runner._active == 0
 
 
 @pytest.mark.parametrize('class_name', ['ControlEditor', 'ComboConfigDialog', 'DoublePressDialog'])
@@ -293,7 +292,7 @@ def test_root_without_sudo_caller_skips_launch(monkeypatch, caplog):
     monkeypatch.delenv('SUDO_UID', raising=False)
     popen = Mock()
     monkeypatch.setattr(command_action.subprocess, 'Popen', popen)
-    assert not CommandRunner().launch(ARGV)
+    CommandRunner().launch(ARGV).join(3)
     popen.assert_not_called()
     assert 'No valid non-root sudo caller' in caplog.text
 
@@ -311,7 +310,7 @@ def test_sudo_launch_drops_credentials_and_keeps_desktop_environment(monkeypatch
     popen = Mock()
     popen.return_value.wait.return_value = 0
     monkeypatch.setattr(command_action.subprocess, 'Popen', popen)
-    assert CommandRunner().launch(ARGV)
+    CommandRunner().launch(ARGV).join(3)
     lookup.assert_called_once_with(1001)
     kwargs = popen.call_args.kwargs
     assert (kwargs['user'], kwargs['group'], kwargs['extra_groups']) == (1001, 1002, [1002, 1003])
@@ -411,8 +410,8 @@ def test_reload_releases_held_modifier_before_loading_new_bindings(driver, monke
     send(driver, 'side', False)
 
 
-@pytest.mark.parametrize('save_flow', ['save', 'switch', 'close'])
-def test_new_profile_saves_pending_command(qapp, tmp_path, monkeypatch, save_flow):
+@pytest.mark.parametrize('save_flow', ['save', 'switch', 'close', 'update'])
+def test_profile_saves_pending_command(qapp, tmp_path, monkeypatch, save_flow):
     from tuxbox.gui import config_writer, main_window
 
     path = tmp_path / 'new.profile'
@@ -423,13 +422,20 @@ def test_new_profile_saves_pending_command(qapp, tmp_path, monkeypatch, save_flo
     monkeypatch.setattr(main_window.QMessageBox, 'information', Mock())
     monkeypatch.setattr(main_window.QMessageBox, 'question', Mock(return_value=main_window.QMessageBox.Save))
     window = main_window.TuxBoxConfigWindow()
-    window._on_profile_selected(Profile('new', mapping={}))
+    profile = Profile('new', mapping={})
+    if save_flow == 'update':
+        profile.mapping_comments['c2'] = 'Keep this'
+        assert save_profile_to_file(profile, path)
+    monkeypatch.setattr(config_writer, 'profile_exists', lambda name: path.exists())
+    write = Mock(wraps=save_profile_to_file)
+    monkeypatch.setattr(config_writer, 'save_profile_to_file', write)
+    window._on_profile_selected(profile)
     window._on_control_selected('c1')
     editor = window.control_editor
     editor.action_type_combo.setCurrentIndex(editor.action_type_combo.findData('Run command'))
     editor.command_input.setText('/tmp/script "new argument"')
     editor._on_apply()
-    if save_flow == 'save':
+    if save_flow in ('save', 'update'):
         window._on_save()
     elif save_flow == 'switch':
         window._on_profile_selected(Profile('other', mapping={}))
@@ -440,6 +446,9 @@ def test_new_profile_saves_pending_command(qapp, tmp_path, monkeypatch, save_flo
     assert profile.mapping[bytes([BUTTON_CODES['c1'][0]])] == [
         (COMMAND_EVENT, ('/tmp/script', 'new argument'), 1),
     ]
+    write.assert_called_once()
+    if save_flow == 'update':
+        assert profile.mapping_comments['c2'] == 'Keep this'
     reload_driver.assert_called_once()
     if save_flow != 'close':
         window.close()
@@ -474,3 +483,63 @@ def test_cancel_import_with_command_leaves_profile_uninstalled(qapp, tmp_path, m
     profile_manager.ProfileManager._on_import_profile(None)
     confirm.assert_called_once()
     install.assert_not_called()
+
+
+@pytest.mark.parametrize('on_release', [False, True])
+def test_late_modifier_does_not_steal_release(driver, monkeypatch, on_release):
+    from evdev import ecodes as e
+
+    launch = Mock()
+    monkeypatch.setattr('tuxbox.device_base.command_runner.launch', launch)
+    driver.modifier_buttons = {'side'}
+    driver.modifier_mappings = {('side', 'c1'): parse_action(ACTION)}
+    if on_release:
+        driver.current_profile.on_release_controls.add('c1')
+    driver.mapping = {bytes([code]): events for code, events in
+                      zip(BUTTON_CODES['c1'], create_button_mapping('KEY_A'))}
+
+    send(driver, 'c1')
+    send(driver, 'side')
+    send(driver, 'c1', False)
+    driver.controller.write.assert_called_with(e.EV_KEY, e.KEY_A, 0)
+    launch.assert_not_called()
+
+
+def test_failed_import_preserves_existing_profile(qapp, tmp_path, monkeypatch):
+    from tuxbox.gui import profile_manager as gui
+
+    path = tmp_path / 'incoming.profile'
+    path.write_text(f'[profile]\nname=incoming\n[mappings]\nc1={ACTION}\n')
+    monkeypatch.setattr(gui.QFileDialog, 'getOpenFileName', lambda *_: (str(path), ''))
+    monkeypatch.setattr(gui.QMessageBox, 'warning', Mock(return_value=gui.QMessageBox.Ok))
+    monkeypatch.setattr(gui.QMessageBox, 'critical', Mock())
+    monkeypatch.setattr(gui, 'profile_exists_in_config', lambda name: True)
+    dialog = Mock()
+    dialog.exec.return_value = gui.QDialog.Accepted
+    dialog.get_result.return_value = (gui.ImportConflictDialog.REPLACE, None)
+    monkeypatch.setattr(gui, 'ImportConflictDialog', Mock(return_value=dialog))
+    delete = Mock()
+    install = Mock(return_value=False)
+    monkeypatch.setattr(gui, 'delete_profile', delete)
+    monkeypatch.setattr(gui, 'install_imported_profile', install)
+
+    gui.ProfileManager._on_import_profile(None)
+    install.assert_called_once()
+    delete.assert_not_called()
+
+
+@pytest.mark.parametrize('on_release', [False, True])
+def test_keyboard_double_press_releases_both_keys(driver, on_release):
+    from evdev import ecodes as e
+
+    driver.current_profile.double_press_actions = {'c1': 'KEY_B'}
+    if on_release:
+        driver.current_profile.on_release_controls.add('c1')
+    driver.mapping = {bytes([code]): events for code, events in
+                      zip(BUTTON_CODES['c1'], create_button_mapping('KEY_A'))}
+    for _ in range(2):
+        send(driver, 'c1')
+        send(driver, 'c1', False)
+    assert [call.args for call in driver.controller.write.call_args_list] == [
+        (e.EV_KEY, key, value) for key in (e.KEY_A, e.KEY_B) for value in (1, 0)
+    ]

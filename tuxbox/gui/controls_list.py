@@ -4,8 +4,6 @@
 Displays all TourBox controls and their current mappings.
 """
 
-from tuxbox.command_action import COMMAND_EVENT, PREFIX, format_command
-
 import logging
 from typing import Optional, Dict
 from PySide6.QtWidgets import (
@@ -15,7 +13,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from evdev import ecodes as e
 
-# Import from existing driver code
+from tuxbox.command_action import COMMAND_EVENT, PREFIX, format_command
 from tuxbox.config_loader import Profile, BUTTON_CODES
 
 from tuxbox.gui.ui_constants import TABLE_ROW_HEIGHT_MULTIPLIER

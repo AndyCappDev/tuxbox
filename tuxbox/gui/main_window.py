@@ -17,9 +17,7 @@ from .controls_list import CONTROL_DISPLAY_NAMES, ControlsList
 from .controller_view import ControllerView
 from .driver_manager import DriverManager
 from .control_editor import DIAL_DISPLAY_NAMES, ControlEditor, ROTARY_TO_DIAL
-from .config_writer import (save_profile, save_profile_metadata, create_new_profile,
-                            profile_exists_in_config, cleanup_old_backups,
-                            save_modifier_config, save_mapping_comments, save_haptic_config)
+from .config_writer import cleanup_old_backups, save_profile_changes
 from .keymap_util import get_system_display_hints
 from tuxbox.command_action import PREFIX
 from tuxbox.i18n import _, active_language, setup as setup_i18n
@@ -849,137 +847,68 @@ class TuxBoxConfigWindow(QMainWindow):
         self.setWindowTitle(title)
 
     def _persist_profile(self) -> bool:
-        # Apply per-dial haptic strength settings
-        for dial_name, haptic_strength in self.modified_haptic.items():
-            if haptic_strength is None:
-                # "Use Profile Default" - remove per-dial setting
-                if dial_name in self.current_profile.haptic_config.dial_settings:
-                    del self.current_profile.haptic_config.dial_settings[dial_name]
-            else:
-                # Set per-dial haptic strength
-                self.current_profile.haptic_config.dial_settings[dial_name] = haptic_strength
-
-        # Apply per-dial haptic speed settings
-        for dial_name, haptic_speed in self.modified_haptic_speed.items():
-            if haptic_speed is None:
-                # "Use Profile Default" - remove per-dial speed setting
-                if dial_name in self.current_profile.haptic_config.dial_speed_settings:
-                    del self.current_profile.haptic_config.dial_speed_settings[dial_name]
-            else:
-                # Set per-dial haptic speed
-                self.current_profile.haptic_config.dial_speed_settings[dial_name] = haptic_speed
-
-        # Apply per-combo haptic strength settings (modifier + dial combinations)
-        for (modifier_name, dial_name), haptic_strength in self.modified_combo_haptic.items():
-            combo_key = (dial_name, modifier_name)  # HapticConfig uses (dial, modifier)
-            if haptic_strength is None:
-                # "Use Profile Default" - remove per-combo setting
-                if combo_key in self.current_profile.haptic_config.combo_settings:
-                    del self.current_profile.haptic_config.combo_settings[combo_key]
-            else:
-                # Set per-combo haptic strength
-                self.current_profile.haptic_config.combo_settings[combo_key] = haptic_strength
-
-        # Apply per-combo haptic speed settings (modifier + dial combinations)
-        for (modifier_name, dial_name), haptic_speed in self.modified_combo_haptic_speed.items():
-            combo_key = (dial_name, modifier_name)  # HapticConfig uses (dial, modifier)
-            if haptic_speed is None:
-                # "Use Profile Default" - remove per-combo speed setting
-                if combo_key in self.current_profile.haptic_config.combo_speed_settings:
-                    del self.current_profile.haptic_config.combo_speed_settings[combo_key]
-            else:
-                # Set per-combo haptic speed
-                self.current_profile.haptic_config.combo_speed_settings[combo_key] = haptic_speed
-
-        # Apply comments
-        for control_name, comment in self.modified_comments.items():
-            if comment:
-                self.current_profile.mapping_comments[control_name] = comment
-            elif control_name in self.current_profile.mapping_comments:
-                del self.current_profile.mapping_comments[control_name]
-
-        # Apply modifier configurations
-        for control_name, modifier_config in self.modified_modifiers.items():
-            if modifier_config.get('is_modifier'):
-                # Add to modifier_buttons set
-                self.current_profile.modifier_buttons.add(control_name)
-
-                # Set base action
-                base_action = modifier_config.get('base_action', '').strip()
-                if base_action:
-                    self.current_profile.modifier_base_actions[control_name] = base_action
-                elif control_name in self.current_profile.modifier_base_actions:
-                    del self.current_profile.modifier_base_actions[control_name]
-
-                # Set base action comment
-                base_action_comment = modifier_config.get('base_action_comment', '').strip()
-                base_action_key = f"{control_name}.base_action"
-                if base_action_comment:
-                    self.current_profile.mapping_comments[base_action_key] = base_action_comment
-                elif base_action_key in self.current_profile.mapping_comments:
-                    del self.current_profile.mapping_comments[base_action_key]
-
-                # Set combos
-                # First, remove old combos for this modifier
-                old_combos = [(mod, ctrl) for (mod, ctrl) in self.current_profile.modifier_mappings.keys() if mod == control_name]
-                for combo_key in old_combos:
-                    del self.current_profile.modifier_mappings[combo_key]
-                    if combo_key in self.current_profile.modifier_combo_comments:
-                        del self.current_profile.modifier_combo_comments[combo_key]
-
-                # Add new combos
-                for ctrl, (action, combo_comment) in modifier_config.get('combos', {}).items():
-                    combo_key = (control_name, ctrl)
-                    self.current_profile.modifier_mappings[combo_key] = action
-                    if combo_comment:
-                        self.current_profile.modifier_combo_comments[combo_key] = combo_comment
-            else:
-                # is_modifier is False - remove modifier configuration
-                # Remove from modifier_buttons set
-                if control_name in self.current_profile.modifier_buttons:
-                    self.current_profile.modifier_buttons.discard(control_name)
-
-                # Remove base action
-                if control_name in self.current_profile.modifier_base_actions:
-                    del self.current_profile.modifier_base_actions[control_name]
-
-                # Remove base action comment
-                base_action_key = f"{control_name}.base_action"
-                if base_action_key in self.current_profile.mapping_comments:
-                    del self.current_profile.mapping_comments[base_action_key]
-
-                # Remove all combos for this modifier
-                old_combos = [(mod, ctrl) for (mod, ctrl) in self.current_profile.modifier_mappings.keys() if mod == control_name]
-                for combo_key in old_combos:
-                    del self.current_profile.modifier_mappings[combo_key]
-                    if combo_key in self.current_profile.modifier_combo_comments:
-                        del self.current_profile.modifier_combo_comments[combo_key]
-
         profile = self.current_profile
+        haptic = profile.haptic_config
+        for settings, changes in (
+            (haptic.dial_settings, self.modified_haptic),
+            (haptic.dial_speed_settings, self.modified_haptic_speed),
+            (haptic.combo_settings, self.modified_combo_haptic),
+            (haptic.combo_speed_settings, self.modified_combo_haptic_speed),
+        ):
+            for key, value in changes.items():
+                # The editor uses (modifier, dial), HapticConfig uses (dial, modifier).
+                if isinstance(key, tuple):
+                    key = key[::-1]
+                if value is None:
+                    settings.pop(key, None)
+                else:
+                    settings[key] = value
+
+        for control, comment in self.modified_comments.items():
+            if comment:
+                profile.mapping_comments[control] = comment
+            else:
+                profile.mapping_comments.pop(control, None)
+
+        for control, config in self.modified_modifiers.items():
+            # Replace the entire modifier, including any deleted combos.
+            profile.modifier_base_actions.pop(control, None)
+            base_key = f"{control}.base_action"
+            profile.mapping_comments.pop(base_key, None)
+            for key in list(profile.modifier_mappings):
+                if key[0] == control:
+                    del profile.modifier_mappings[key]
+                    profile.modifier_combo_comments.pop(key, None)
+
+            if not config.get('is_modifier'):
+                profile.modifier_buttons.discard(control)
+                continue
+
+            profile.modifier_buttons.add(control)
+            action = config.get('base_action', '').strip()
+            comment = config.get('base_action_comment', '').strip()
+            if action:
+                profile.modifier_base_actions[control] = action
+            if comment:
+                profile.mapping_comments[base_key] = comment
+            for target, (action, comment) in config.get('combos', {}).items():
+                profile.modifier_mappings[control, target] = action
+                if comment:
+                    profile.modifier_combo_comments[control, target] = comment
+
         mappings = {
             control: action for control, action in self.modified_mappings.items()
             if control not in profile.modifier_buttons
         }
         original_name = self.profile_original_names.get(id(profile), profile.name)
-        if not profile_exists_in_config(original_name):
-            if not create_new_profile(profile, mappings):
-                return False
+        saved = save_profile_changes(
+            profile, original_name, mappings,
+            modifiers_changed=bool(self.modified_modifiers),
+            comments_changed=bool(self.modified_comments),
+        )
+        if saved:
             self.profile_original_names[id(profile)] = profile.name
-            return True
-
-        old_name = original_name if original_name != profile.name else None
-        if not save_profile_metadata(profile, old_name):
-            return False
-        if old_name:
-            self.profile_original_names[id(profile)] = profile.name
-
-        if self.modified_modifiers and not save_modifier_config(profile):
-            return False
-        if mappings and not save_profile(profile, mappings):
-            return False
-        if self.modified_comments and not save_mapping_comments(profile):
-            return False
-        return save_haptic_config(profile)
+        return saved
 
     def _reload_saved_profile(self):
         cleanup_old_backups()

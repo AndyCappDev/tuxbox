@@ -62,45 +62,38 @@ def _command_context():
 
 
 class CommandRunner:
-    """Bounded, nonblocking launch; children are reaped even without further input."""
+    """Limit concurrent commands without blocking the input thread."""
+
     def __init__(self, limit=4):
-        self.limit = limit
-        self._active = 0
-        self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(limit)
 
     def launch(self, argv):
-        try:
-            context = _command_context()
-        except (OSError, ValueError) as error:
-            logger.warning('Command action skipped: %s', error)
-            return False
+        if not self._slots.acquire(blocking=False):
+            logger.warning('Command concurrency limit reached; action dropped')
+            return None
 
-        with self._lock:
-            if self._active >= self.limit:
-                logger.warning('Command concurrency limit reached; action dropped')
-                return False
-            self._active += 1
+        worker = threading.Thread(target=self._run, args=(argv,), daemon=True, name='tuxbox-command')
+        try:
+            worker.start()
+        except RuntimeError:
+            self._slots.release()
+            logger.exception('Could not start command worker')
+            return None
+        return worker
+
+    def _run(self, argv):
         try:
             child = subprocess.Popen(
                 argv, shell=False, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, close_fds=True, **context)
-        except (OSError, ValueError):
-            with self._lock:
-                self._active -= 1
-            logger.exception('Could not launch command executable %r', argv[0])
-            return False
-
-        def reap():
-            try:
-                status = child.wait()
-                if status:
-                    logger.warning('Command executable %r exited with status %s', argv[0], status)
-            finally:
-                with self._lock:
-                    self._active -= 1
-        threading.Thread(target=reap, daemon=True, name='tuxbox-command').start()
-        return True
+                start_new_session=True, close_fds=True, **_command_context())
+            status = child.wait()
+            if status:
+                logger.warning('Command executable %r exited with status %s', argv[0], status)
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning('Could not run command executable %r: %s', argv[0], error)
+        finally:
+            self._slots.release()
 
 
 runner = CommandRunner()
