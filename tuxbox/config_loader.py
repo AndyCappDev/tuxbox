@@ -15,6 +15,8 @@ from typing import Dict, List, Tuple, Optional, Set
 from dataclasses import dataclass, field
 from evdev import ecodes as e
 
+from .command_action import COMMAND_EVENT, PREFIX, format_command, parse_command
+
 from .haptic import HapticConfig, HapticStrength, HapticSpeed
 from .window_monitor import (
     DEFAULT_POLL_INTERVAL,
@@ -69,6 +71,8 @@ class Profile:
 
     # Per-profile modifier delay override (None = use global, 0 = disabled, >0 = ms)
     modifier_delay: Optional[int] = None
+    # Text kept for editing while the corresponding event lists stay empty.
+    invalid_command_mappings: Dict[str, str] = field(default_factory=dict)
 
     def matches(self, window_info) -> bool:
         """Check if this profile matches the given window info"""
@@ -240,6 +244,8 @@ def normalize_action(action_str: str) -> str:
     Returns:
         Action string like 'KEY_LEFTCTRL+BTN_LEFT'
     """
+    if action_str.startswith(PREFIX):
+        return action_str
     parts = [p.strip() for p in action_str.split('+')]
     return '+'.join(LEGACY_KEY_ALIASES.get(p, p) for p in parts)
 
@@ -285,6 +291,13 @@ def parse_action(action_str: str) -> List[Tuple[int, int, int]]:
     if not action_str or action_str == 'none':
         return events
 
+    if action_str.startswith(PREFIX):
+        try:
+            return [(COMMAND_EVENT, parse_command(action_str), 1)]
+        except (ValueError, TypeError) as error:
+            logger.warning("Invalid command action: %s", error)
+            return []
+
     # Split by + first to handle compound actions like KEY_LEFTCTRL+REL_WHEEL:1
     parts = normalize_action(action_str).split('+')
 
@@ -314,6 +327,19 @@ def parse_action(action_str: str) -> List[Tuple[int, int, int]]:
             logger.warning(f"Unknown key/button name: {part}")
 
     return events
+
+
+def events_to_action_string(events, *, empty: str = 'none') -> str:
+    """Convert mapped events back to a profile action string."""
+    parts = []
+    for event_type, code, value in events or ():
+        if event_type == COMMAND_EVENT:
+            parts.append(format_command(code))
+        elif event_type == e.EV_KEY and value == 1 and code in KEY_CODE_TO_NAME:
+            parts.append(KEY_CODE_TO_NAME[code])
+        elif event_type == e.EV_REL and code in REL_CODE_TO_NAME:
+            parts.append(f"{REL_CODE_TO_NAME[code]}:{value}")
+    return '+'.join(parts) or empty
 
 
 def create_button_mapping(press_action: str, release_action: str = None) -> Tuple[List, List]:
@@ -810,7 +836,7 @@ def parse_modifier_mappings(config: configparser.ConfigParser, section_name: str
                 modifier_name = parts[0].strip()
                 if modifier_name in modifier_buttons:
                     modifier_base_actions[modifier_name] = normalize_action(value)
-                    logger.debug(f"Found base action for modifier {modifier_name}: {value.strip()}")
+                    logger.debug("Found base action for modifier %s", modifier_name)
 
         # Check for modifier combination: "modifier.control = ACTION"
         elif '.' in key and not key.endswith('.comment') and not key.endswith('.base_action'):
@@ -822,12 +848,12 @@ def parse_modifier_mappings(config: configparser.ConfigParser, section_name: str
                 if modifier_name in modifier_buttons:
                     # Validate: prevent self-referential combos
                     if modifier_name == control_name:
-                        logger.error(f"Invalid self-referential combo: {key} = {value}")
+                        logger.error("Invalid self-referential combo: %s", key)
                         logger.error(f"A modifier button cannot be combined with itself")
                         continue
 
                     modifier_mappings[(modifier_name, control_name)] = normalize_action(value)
-                    logger.debug(f"Found modifier combo: {modifier_name}.{control_name} = {value.strip()}")
+                    logger.debug("Found modifier combo: %s.%s", modifier_name, control_name)
 
     return modifier_buttons, modifier_mappings, modifier_base_actions
 

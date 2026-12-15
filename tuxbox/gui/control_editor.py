@@ -5,15 +5,18 @@ Allows editing of individual control actions with modifiers, keys, and action ty
 """
 
 import logging
+import shlex
 from typing import Optional
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QPushButton, QLineEdit, QGroupBox, QButtonGroup, QTextEdit,
     QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
-    QDialogButtonBox
+    QDialogButtonBox, QMessageBox
 )
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QKeyEvent
+
+from tuxbox.command_action import PREFIX, format_command, parse_command
 from evdev import ecodes as e
 from tuxbox.config_loader import VALID_MODIFIER_BUTTONS
 from tuxbox.gui.ui_constants import TABLE_ROW_HEIGHT_MULTIPLIER, TEXT_EDIT_HEIGHT_MULTIPLIER
@@ -175,8 +178,8 @@ DIAL_DISPLAY_NAMES = {
 # Action types, and the mouse actions offered for them. The English strings are
 # both the labels (translated at display time) and the keys the action parser
 # stores as item data.
-ACTION_TYPES = (N_("Keyboard"), N_("Mouse"), N_("None"))
-ACTION_TYPES_WITHOUT_NONE = (N_("Keyboard"), N_("Mouse"))
+ACTION_TYPES = (N_("Keyboard"), N_("Mouse"), N_("Run command"), N_("None"))
+ACTION_TYPES_WITHOUT_NONE = (N_("Keyboard"), N_("Mouse"), N_("Run command"))
 MOUSE_ACTIONS = (
     N_("Scroll Up"), N_("Scroll Down"), N_("Scroll Left"), N_("Scroll Right"),
     N_("Left Click"), N_("Right Click"), N_("Middle Click"),
@@ -357,6 +360,7 @@ class ComboConfigDialog(QDialog):
         action_type_layout.addWidget(self.action_type_combo)
         action_type_layout.addStretch()
         layout.addLayout(action_type_layout)
+        self.command_group, self.command_input = create_command_group(layout)
 
         # Keyboard action group - all on one row
         self.keyboard_group = QGroupBox(_("Keyboard Action"))
@@ -512,7 +516,7 @@ class ComboConfigDialog(QDialog):
 
         # Dialog buttons
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        button_box.accepted.connect(self.accept)
+        button_box.accepted.connect(lambda: accept_command_dialog(self))
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
@@ -525,17 +529,10 @@ class ComboConfigDialog(QDialog):
             self.haptic_group.show()
 
     def _on_action_type_changed(self, _index: int):
-        """Handle action type change"""
         action_type = self.action_type_combo.currentData()
-        if action_type == "Keyboard":
-            self.keyboard_group.show()
-            self.mouse_group.hide()
-        elif action_type == "Mouse":
-            self.keyboard_group.hide()
-            self.mouse_group.show()
-        else:  # None
-            self.keyboard_group.hide()
-            self.mouse_group.hide()
+        self.keyboard_group.setVisible(action_type == "Keyboard")
+        self.mouse_group.setVisible(action_type == "Mouse")
+        self.command_group.setVisible(action_type == "Run command")
 
     def _on_control_changed(self, control_name: str):
         """Handle control selection change - show/hide haptic for rotary controls"""
@@ -557,6 +554,10 @@ class ComboConfigDialog(QDialog):
 
     def _parse_and_populate(self, action_str: str):
         """Parse action string and populate UI fields"""
+        if action_str and action_str.startswith(PREFIX):
+            populate_command_input(self.command_input, action_str)
+            select_combo_key(self.action_type_combo, "Run command")
+            return
         if not action_str or action_str == "none":
             select_combo_key(self.action_type_combo, "None")
             return
@@ -635,6 +636,8 @@ class ComboConfigDialog(QDialog):
     def get_action(self) -> str:
         """Get configured action string"""
         action_type = self.action_type_combo.currentData()
+        if action_type == "Run command":
+            return command_from_input(self.command_input)
 
         if action_type == "None":
             return "none"
@@ -736,6 +739,7 @@ class DoublePressDialog(QDialog):
         action_type_layout.addWidget(self.action_type_combo)
         action_type_layout.addStretch()
         layout.addLayout(action_type_layout)
+        self.command_group, self.command_input = create_command_group(layout)
 
         # Keyboard action group
         self.keyboard_group = QGroupBox(_("Keyboard Action"))
@@ -825,7 +829,7 @@ class DoublePressDialog(QDialog):
 
         # Dialog buttons
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        button_box.accepted.connect(self.accept)
+        button_box.accepted.connect(lambda: accept_command_dialog(self))
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
@@ -835,12 +839,9 @@ class DoublePressDialog(QDialog):
 
     def _on_action_type_changed(self, _index: int):
         action_type = self.action_type_combo.currentData()
-        if action_type == "Keyboard":
-            self.keyboard_group.show()
-            self.mouse_group.hide()
-        else:
-            self.keyboard_group.hide()
-            self.mouse_group.show()
+        self.keyboard_group.setVisible(action_type == "Keyboard")
+        self.mouse_group.setVisible(action_type == "Mouse")
+        self.command_group.setVisible(action_type == "Run command")
 
     def _on_key_input_changed(self, text: str):
         if text:
@@ -853,6 +854,10 @@ class DoublePressDialog(QDialog):
 
     def _parse_and_populate(self, action_str: str):
         """Parse action string and populate UI"""
+        if action_str and action_str.startswith(PREFIX):
+            populate_command_input(self.command_input, action_str)
+            select_combo_key(self.action_type_combo, "Run command")
+            return
         if not action_str:
             return
 
@@ -908,6 +913,8 @@ class DoublePressDialog(QDialog):
     def get_action(self) -> str:
         """Get configured action string"""
         action_type = self.action_type_combo.currentData()
+        if action_type == "Run command":
+            return command_from_input(self.command_input)
 
         if action_type == "Mouse":
             action = self.mouse_combo.currentData()
@@ -1022,6 +1029,7 @@ class ControlEditor(QWidget):
         action_type_layout.addWidget(self.action_type_combo)
         action_type_layout.addStretch()
         layout.addLayout(action_type_layout)
+        self.command_group, self.command_input = create_command_group(layout)
 
         # Keyboard action group - all controls on one row
         self.keyboard_group = QGroupBox(_("Keyboard Action"))
@@ -1431,7 +1439,9 @@ class ControlEditor(QWidget):
         Args:
             action_str: Action string like 'KEY_LEFTCTRL+KEY_C' or 'REL_WHEEL:1'
         """
-        # Reset UI
+        self.command_input.clear()
+        self.command_input.setPlaceholderText(COMMAND_PLACEHOLDER)
+        self.command_input.setToolTip("")
         self.ctrl_btn.setChecked(False)
         self.alt_btn.setChecked(False)
         self.shift_btn.setChecked(False)
@@ -1444,6 +1454,12 @@ class ControlEditor(QWidget):
         self.mouse_alt_btn.setChecked(False)
         self.mouse_shift_btn.setChecked(False)
         self.mouse_super_btn.setChecked(False)
+
+        if action_str and action_str.startswith(PREFIX):
+            self.mouse_direction_combo.setCurrentIndex(0)
+            populate_command_input(self.command_input, action_str)
+            select_combo_key(self.action_type_combo, "Run command")
+            return
 
         if not action_str or action_str == "(none)" or action_str == "(unmapped)":
             select_combo_key(self.action_type_combo, "None")
@@ -1602,32 +1618,11 @@ class ControlEditor(QWidget):
                         self.special_key_combo.setCurrentIndex(0)
 
     def _on_action_type_changed(self, _index: int):
-        """Handle action type change"""
-        # Check if current control is rotary (they never have double-press)
-        is_rotary = self.current_control in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw')
-
         action_type = self.action_type_combo.currentData()
-        if action_type == "Keyboard":
-            self.keyboard_group.show()
-            self.mouse_group.hide()
-            # Enable double-press for keyboard actions (unless rotary)
-            if not is_rotary:
-                self.double_press_section.show()
-                self.double_press_section.setEnabled(True)
-        elif action_type == "Mouse":
-            self.keyboard_group.hide()
-            self.mouse_group.show()
-            # Disable (gray out) double-press for mouse actions (not practical)
-            if not is_rotary:
-                self.double_press_section.show()
-                self.double_press_section.setEnabled(False)
-        else:  # None
-            self.keyboard_group.hide()
-            self.mouse_group.hide()
-            # Disable double-press for None
-            if not is_rotary:
-                self.double_press_section.show()
-                self.double_press_section.setEnabled(False)
+        self.keyboard_group.setVisible(action_type == "Keyboard")
+        self.mouse_group.setVisible(action_type == "Mouse")
+        self.command_group.setVisible(action_type == "Run command")
+        self.double_press_section.setEnabled(action_type in ("Keyboard", "Run command"))
 
     def _on_key_input_changed(self, text: str):
         """Handle key input text change - clear special key dropdown"""
@@ -1646,8 +1641,11 @@ class ControlEditor(QWidget):
             return
 
         # Build action string from keyboard/mouse UI
-        action_str = self._build_action_string()
-        logger.info(f"Apply: {self.current_control} -> {action_str}")
+        try:
+            action_str = self._build_action_string()
+        except ValueError as error:
+            QMessageBox.warning(self, _("Invalid command"), str(error))
+            return
 
         # Emit action change
         self.action_changed.emit(self.current_control, action_str)
@@ -1663,7 +1661,6 @@ class ControlEditor(QWidget):
             dp_comment = self._get_dp_comment()
             self.double_press_action_changed.emit(self.current_control, dp_action)
             self.double_press_comment_changed.emit(self.current_control, dp_comment)
-            logger.info(f"Apply double-press: {self.current_control} -> {dp_action or '(none)'}")
 
             # Emit on-release state
             on_release = self.on_release_checkbox.isChecked()
@@ -1717,6 +1714,8 @@ class ControlEditor(QWidget):
             Action string like 'KEY_LEFTCTRL+KEY_C' or 'REL_WHEEL:1'
         """
         action_type = self.action_type_combo.currentData()
+        if action_type == "Run command":
+            return command_from_input(self.command_input)
 
         if action_type == "None":
             return "none"
@@ -1963,6 +1962,8 @@ class ControlEditor(QWidget):
         """
         if not action_str or action_str == "none":
             return _("(none)")
+        if action_str.startswith(PREFIX):
+            return action_str
 
         # Handle simple mouse actions (no modifiers)
         if action_str.startswith("REL_WHEEL:") and "+" not in action_str:
@@ -2108,3 +2109,48 @@ class ControlEditor(QWidget):
             # Don't emit signal here - it's emitted in _on_apply
             # This is just for immediate UI feedback/logging
             logger.debug(f"On-release checkbox {'checked' if enabled else 'unchecked'} for {self.current_control}")
+
+
+COMMAND_PLACEHOLDER = '/home/user/bin/script "argument with spaces"'
+
+
+def create_command_group(layout):
+    group = QGroupBox(_("Run command"))
+    command_layout = QVBoxLayout(group)
+    field = QLineEdit()
+    field.setMaxLength(2**31 - 1)  # The default limit would truncate valid command arguments.
+    field.setPlaceholderText(COMMAND_PLACEHOLDER)
+    command_layout.addWidget(field)
+    help_label = QLabel(_("Runs as your user without a shell. Use an absolute script path. Only run trusted commands."))
+    help_label.setWordWrap(True)
+    command_layout.addWidget(help_label)
+    layout.addWidget(group)
+    group.hide()
+    return group, field
+
+
+def command_from_input(field):
+    action = format_command(shlex.split(field.text()))
+    parse_command(action)
+    return action
+
+
+def populate_command_input(field, action):
+    try:
+        text = shlex.join(parse_command(action))
+        field.setText(text)
+        if field.text() != text:
+            raise ValueError(_("The command contains characters this field cannot represent."))
+    except ValueError as error:
+        field.clear()
+        field.setPlaceholderText(action)
+        field.setToolTip(str(error))
+
+
+def accept_command_dialog(dialog):
+    try:
+        dialog.get_action()
+    except ValueError as error:
+        QMessageBox.warning(dialog, _("Invalid command"), str(error))
+        return
+    dialog.accept()

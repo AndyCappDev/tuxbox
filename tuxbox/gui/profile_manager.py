@@ -15,6 +15,7 @@ from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QFont
 
 # Import from existing driver code
+from tuxbox.command_action import COMMAND_EVENT, PREFIX
 from tuxbox.config_loader import Profile
 from tuxbox.haptic import HapticConfig
 from tuxbox.i18n import _
@@ -375,7 +376,8 @@ class ProfileManager(QWidget):
                 window_title=None,
                 app_id=None,
                 mapping=self.current_profile.mapping.copy() if self.current_profile.mapping else {},
-                capabilities=self.current_profile.capabilities.copy() if self.current_profile.capabilities else {}
+                capabilities=self.current_profile.capabilities.copy() if self.current_profile.capabilities else {},
+                invalid_command_mappings=self.current_profile.invalid_command_mappings.copy(),
             )
             logger.info(f"Created new profile '{name}' based on '{self.current_profile.name}'")
         else:
@@ -685,6 +687,26 @@ class ProfileManager(QWidget):
                 _("Import Failed"),
                 _('Failed to import profile:\n\n%s') % (error,)
             )
+            return
+
+        has_commands = any(
+            event_type == COMMAND_EVENT
+            for events in profile.mapping.values()
+            for event_type, _, _ in events
+        ) or any(
+            action.startswith(PREFIX)
+            for actions in (profile.modifier_mappings, profile.modifier_base_actions,
+                            profile.double_press_actions)
+            for action in actions.values()
+        )
+        if has_commands and QMessageBox.warning(
+            self,
+            _("Import Command Bindings"),
+            _("This profile can run programs on your computer when you use the controller. "
+              "Import it only if you trust its source."),
+            QMessageBox.Ok | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        ) != QMessageBox.Ok:
             return
 
         # Check for name conflict

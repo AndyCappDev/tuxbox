@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Set
 from datetime import datetime
 
+from .command_action import PREFIX, parse_command
 from .haptic import HapticConfig, HapticStrength, HapticSpeed
 
 from tuxbox.i18n import _
@@ -257,11 +258,12 @@ def discover_profiles() -> List[Path]:
     return sorted(profiles, key=sort_key)
 
 
-def validate_profile_file(filepath: Path) -> Tuple[bool, str]:
+def validate_profile_file(filepath: Path, *, strict_commands: bool = True) -> Tuple[bool, str]:
     """Validate a .profile file
 
     Args:
         filepath: Path to the .profile file
+        strict_commands: Reject malformed commands when validating an import
 
     Returns:
         Tuple of (is_valid, error_message)
@@ -291,6 +293,19 @@ def validate_profile_file(filepath: Path) -> Tuple[bool, str]:
         # Check for invalid characters in name
         if ':' in name or '[' in name or ']' in name:
             return False, _("Profile name cannot contain ':', '[', or ']' characters")
+
+        if strict_commands:
+            for section in ('mappings', 'modifiers'):
+                if not config.has_section(section):
+                    continue
+                for key, action in config[section].items():
+                    if action.startswith(PREFIX):
+                        try:
+                            parse_command(action)
+                        except ValueError as error:
+                            return False, _("Invalid command in [%(section)s] %(key)s — %(error)s") % {
+                                'section': section, 'key': key, 'error': error,
+                            }
 
         # Validate mappings if present
         if 'mappings' in config.sections():
@@ -342,7 +357,7 @@ def load_profile_from_file(filepath: Path):
     )
     from evdev import ecodes as e
 
-    is_valid, error = validate_profile_file(filepath)
+    is_valid, error = validate_profile_file(filepath, strict_commands=False)
     if not is_valid:
         logger.error(f"Invalid profile file {filepath}: {error}")
         return None
@@ -386,6 +401,7 @@ def load_profile_from_file(filepath: Path):
 
         # Parse mappings from [mappings] section
         mapping = {}
+        invalid_command_mappings = {}
         double_press_actions = {}
         on_release_controls = set()
         on_release_user_disabled = set()
@@ -422,6 +438,8 @@ def load_profile_from_file(filepath: Path):
                     if len(codes) == 2:
                         press_code, release_code = codes
                         press_events, release_events = create_button_mapping(action)
+                        if action.startswith(PREFIX) and not press_events:
+                            invalid_command_mappings[key] = action
 
                         if is_rotary:
                             mapping[bytes([press_code])] = press_events + release_events
@@ -559,7 +577,8 @@ def load_profile_from_file(filepath: Path):
             double_press_comments=double_press_comments,
             on_release_controls=on_release_controls,
             on_release_user_disabled=on_release_user_disabled,
-            modifier_delay=modifier_delay
+            modifier_delay=modifier_delay,
+            invalid_command_mappings=invalid_command_mappings,
         )
 
         logger.info(f"Loaded profile from file: {profile}")
@@ -568,6 +587,11 @@ def load_profile_from_file(filepath: Path):
     except Exception as ex:
         logger.error(f"Error loading profile from {filepath}: {ex}")
         return None
+
+
+def _format_action_setting(key: str, action: str) -> str:
+    """Keep line breaks in hand-written actions as INI continuation lines."""
+    return f"{key} = " + action.replace('\n', '\n    ')
 
 
 def save_profile_to_file(profile, filepath: Path) -> bool:
@@ -627,17 +651,18 @@ def save_profile_to_file(profile, filepath: Path) -> bool:
 
         # Get action strings from mapping
         action_strings = _get_action_strings_from_mapping(profile)
+        action_strings.update(profile.invalid_command_mappings)
 
         # Also include modifier declarations
         for modifier in sorted(profile.modifier_buttons):
             action_strings[modifier] = 'modifier'
 
         for control in sorted(action_strings.keys()):
-            lines.append(f"{control} = {action_strings[control]}")
+            lines.append(_format_action_setting(control, action_strings[control]))
 
         # Write double-press actions
         for control in sorted(profile.double_press_actions.keys()):
-            lines.append(f"{control}.double = {profile.double_press_actions[control]}")
+            lines.append(_format_action_setting(f"{control}.double", profile.double_press_actions[control]))
 
         # Write on-release controls
         for control in sorted(profile.on_release_controls):
@@ -658,12 +683,13 @@ def save_profile_to_file(profile, filepath: Path) -> bool:
 
                 # Base action
                 if modifier in profile.modifier_base_actions:
-                    lines.append(f"{modifier}.base_action = {profile.modifier_base_actions[modifier]}")
+                    lines.append(_format_action_setting(
+                        f"{modifier}.base_action", profile.modifier_base_actions[modifier]))
 
                 # Combos for this modifier
                 for (mod, control), action in sorted(profile.modifier_mappings.items()):
                     if mod == modifier:
-                        lines.append(f"{mod}.{control} = {action}")
+                        lines.append(_format_action_setting(f"{mod}.{control}", action))
 
             lines.append("")
 
@@ -746,8 +772,7 @@ def _get_action_strings_from_mapping(profile) -> Dict[str, str]:
     Returns:
         Dict mapping control name to action string
     """
-    from .config_loader import BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
-    from evdev import ecodes as e
+    from .config_loader import BUTTON_CODES, events_to_action_string
 
     # Reverse lookup: press_code -> control_name
     code_to_control = {}
@@ -773,25 +798,9 @@ def _get_action_strings_from_mapping(profile) -> Dict[str, str]:
 
         control = code_to_control[code]
 
-        # Check if this is a rotary (events include press+release)
-        is_rotary = control in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw')
-
-        if not events:
-            action_strings[control] = 'none'
-            continue
-
-        # Convert events back to action string
-        key_parts = []
-        for event_type, event_code, value in events:
-            if event_type == e.EV_KEY and value == 1:  # Press only
-                if event_code in KEY_CODE_TO_NAME:
-                    key_parts.append(KEY_CODE_TO_NAME[event_code])
-            elif event_type == e.EV_REL:
-                if event_code in REL_CODE_TO_NAME:
-                    key_parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
-
-        if key_parts:
-            action_strings[control] = '+'.join(key_parts)
+        action = events_to_action_string(events, empty='' if events else 'none')
+        if action:
+            action_strings[control] = action
 
     return action_strings
 

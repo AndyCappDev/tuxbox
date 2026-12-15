@@ -504,7 +504,9 @@ Simulate mouse actions including scrolling and button clicks, with optional modi
 - Map **Ctrl+Left Click** for multi-select in file managers and list views
 - Map **Shift+Left Click** for range selection
 
-#### 3. None (Unmapped)
+#### 3. [Run command](COMMAND_ACTIONS.md)
+
+#### 4. None (Unmapped)
 
 The control does nothing when pressed.
 

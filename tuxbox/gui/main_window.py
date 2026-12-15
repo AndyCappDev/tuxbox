@@ -21,13 +21,14 @@ from .config_writer import (save_profile, save_profile_metadata, create_new_prof
                             profile_exists_in_config, cleanup_old_backups,
                             save_modifier_config, save_mapping_comments, save_haptic_config)
 from .keymap_util import get_system_display_hints
+from tuxbox.command_action import PREFIX
 from tuxbox.i18n import _, active_language, setup as setup_i18n
 
 # Import from existing driver code
 from tuxbox.config_loader import (
-    load_profiles, load_device_config, load_gui_config, DEFAULT_CONTROLLER_MODEL
+    BUTTON_CODES, DEFAULT_CONTROLLER_MODEL, events_to_action_string,
+    load_profiles, load_device_config, load_gui_config
 )
-from evdev import ecodes as e
 
 logger = logging.getLogger(__name__)
 
@@ -326,38 +327,7 @@ class TuxBoxConfigWindow(QMainWindow):
             )
 
             if reply == QMessageBox.Save:
-                # Save the changes (both profile metadata and control mappings)
-                # Get the original name (before any renames) to check if profile exists
-                original_name = self.profile_original_names.get(id(self.current_profile), self.current_profile.name)
-                profile_exists = profile_exists_in_config(original_name)
-
-                if not profile_exists:
-                    # This is a new profile - create it
-                    logger.info(f"Creating new profile: {self.current_profile.name}")
-                    success = create_new_profile(self.current_profile)
-                    # Update the original name tracker for the newly created profile
-                    if success:
-                        self.profile_original_names[id(self.current_profile)] = self.current_profile.name
-                else:
-                    # Existing profile - save metadata and mappings
-                    # Determine if profile was renamed
-                    old_name = original_name if original_name != self.current_profile.name else None
-
-                    metadata_success = save_profile_metadata(self.current_profile, old_name)
-                    # Update the original name tracker if profile was renamed
-                    if old_name and metadata_success:
-                        self.profile_original_names[id(self.current_profile)] = self.current_profile.name
-
-                    mappings_success = True
-                    if self.modified_mappings:
-                        mappings_success = save_profile(self.current_profile, self.modified_mappings)
-
-                    # Save haptic config
-                    haptic_success = save_haptic_config(self.current_profile)
-
-                    success = metadata_success and mappings_success and haptic_success
-
-                if not success:
+                if not self._persist_profile():
                     QMessageBox.critical(
                         self,
                         _("Save Failed"),
@@ -366,7 +336,7 @@ class TuxBoxConfigWindow(QMainWindow):
                     # Reselect the current profile
                     self.profile_manager.reselect_current_profile()
                     return
-                cleanup_old_backups()
+                self._reload_saved_profile()
             elif reply == QMessageBox.Cancel:
                 # Cancel the profile switch - reselect current profile
                 self.profile_manager.reselect_current_profile()
@@ -480,8 +450,10 @@ class TuxBoxConfigWindow(QMainWindow):
         if control_name in self.current_profile.modifier_buttons:
             return self.current_profile.modifier_base_actions.get(control_name, "")
 
+        if control_name in self.current_profile.invalid_command_mappings:
+            return self.current_profile.invalid_command_mappings[control_name]
+
         # Regular controls: reverse the hex-code mapping back to action string
-        from tuxbox.config_loader import BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
         if control_name not in BUTTON_CODES:
             return ""
 
@@ -490,20 +462,7 @@ class TuxBoxConfigWindow(QMainWindow):
             return ""
 
         press_code = bytes([codes[0]])
-        events = self.current_profile.mapping.get(press_code, [])
-        if not events:
-            return ""
-
-        parts = []
-        for event_type, event_code, value in events:
-            if event_type == e.EV_KEY and value == 1:
-                if event_code in KEY_CODE_TO_NAME:
-                    parts.append(KEY_CODE_TO_NAME[event_code])
-            elif event_type == e.EV_REL:
-                if event_code in REL_CODE_TO_NAME:
-                    parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
-
-        return "+".join(parts) if parts else ""
+        return events_to_action_string(self.current_profile.mapping.get(press_code), empty="")
 
     def _on_control_selected(self, control_name: str):
         """Handle control selection from list
@@ -590,7 +549,7 @@ class TuxBoxConfigWindow(QMainWindow):
             control_name: Name of the control
             action_str: New action string
         """
-        logger.info(f"Action changed: {control_name} -> {action_str}")
+        logger.info("Action changed: %s", control_name)
 
         # Track the modification
         self.modified_mappings[control_name] = action_str
@@ -653,7 +612,7 @@ class TuxBoxConfigWindow(QMainWindow):
         if not self.current_profile:
             return
 
-        logger.info(f"Double-press action changed: {control_name} -> {action_str or '(none)'}")
+        logger.info("Double-press action changed: %s", control_name)
 
         # Update the profile directly
         if action_str:
@@ -673,15 +632,10 @@ class TuxBoxConfigWindow(QMainWindow):
             if item and item.data(Qt.UserRole) == control_name:
                 action_item = self.controls_list.table.item(row, 1)
                 if action_item:
-                    # Get the base action (from modified_mappings or current display)
-                    base_action = action_item.text()
-                    # Remove any existing double-press suffix
-                    if " (2×:" in base_action:
-                        base_action = base_action.split(" (2×:")[0]
-                    # Add new double-press suffix if action exists
+                    hints = get_system_display_hints()
+                    base_action = self._action_to_readable(self._get_raw_action_string(control_name), hints)
                     if action_str:
-                        dp_hints = get_system_display_hints()
-                        dp_readable = self._action_to_readable(action_str, dp_hints)
+                        dp_readable = self._action_to_readable(action_str, hints)
                         action_item.setText(f"{base_action} (2×: {dp_readable})")
                     else:
                         action_item.setText(base_action)
@@ -894,26 +848,7 @@ class TuxBoxConfigWindow(QMainWindow):
             title += " *"
         self.setWindowTitle(title)
 
-    def _on_save(self):
-        """Handle Save action - save profile changes to config file"""
-        if not self.current_profile:
-            QMessageBox.warning(self, _("No Profile"), _("No profile is currently selected."))
-            return
-
-        if not self.is_modified:
-            QMessageBox.information(self, _("No Changes"), _("No changes to save."))
-            return
-
-        logger.info(f"Saving profile: {self.current_profile.name}")
-        logger.debug(f"Modified mappings: {self.modified_mappings}")
-        logger.debug(f"Modified comments: {self.modified_comments}")
-        logger.debug(f"Modified modifiers: {self.modified_modifiers}")
-        logger.debug(f"Modified haptic: {self.modified_haptic}")
-        logger.debug(f"Modified haptic speed: {self.modified_haptic_speed}")
-        logger.debug(f"Modified combo haptic: {self.modified_combo_haptic}")
-        logger.debug(f"Modified combo haptic speed: {self.modified_combo_haptic_speed}")
-
-        # Apply modifications to the profile object
+    def _persist_profile(self) -> bool:
         # Apply per-dial haptic strength settings
         for dial_name, haptic_strength in self.modified_haptic.items():
             if haptic_strength is None:
@@ -1020,73 +955,51 @@ class TuxBoxConfigWindow(QMainWindow):
                     if combo_key in self.current_profile.modifier_combo_comments:
                         del self.current_profile.modifier_combo_comments[combo_key]
 
-        # Get the original name (before any renames) to check if profile exists
-        original_name = self.profile_original_names.get(id(self.current_profile), self.current_profile.name)
-        profile_exists = profile_exists_in_config(original_name)
+        profile = self.current_profile
+        mappings = {
+            control: action for control, action in self.modified_mappings.items()
+            if control not in profile.modifier_buttons
+        }
+        original_name = self.profile_original_names.get(id(profile), profile.name)
+        if not profile_exists_in_config(original_name):
+            if not create_new_profile(profile, mappings):
+                return False
+            self.profile_original_names[id(profile)] = profile.name
+            return True
 
-        if not profile_exists:
-            # This is a new profile - create it
-            logger.info(f"Creating new profile: {self.current_profile.name}")
-            success = create_new_profile(self.current_profile)
-            if not success:
-                self.statusBar().showMessage(_("Failed to create new profile"))
-                QMessageBox.critical(
-                    self,
-                    _("Save Failed"),
-                    _("Failed to create new profile '%s'.\n\nCheck the logs for details.") % (self.current_profile.name,)
-                )
-                return
-            # Update the original name tracker for the newly created profile
-            self.profile_original_names[id(self.current_profile)] = self.current_profile.name
-        else:
-            # Existing profile - save metadata and mappings
-            # Determine if profile was renamed
-            old_name = original_name if original_name != self.current_profile.name else None
+        old_name = original_name if original_name != profile.name else None
+        if not save_profile_metadata(profile, old_name):
+            return False
+        if old_name:
+            self.profile_original_names[id(profile)] = profile.name
 
-            # Save profile metadata first (name, window matching)
-            metadata_success = save_profile_metadata(self.current_profile, old_name)
-            if not metadata_success:
-                self.statusBar().showMessage(_("Failed to save profile metadata"))
-                QMessageBox.critical(
-                    self,
-                    _("Save Failed"),
-                    _("Failed to save profile metadata for '%s'.\n\nCheck the logs for details.") % (self.current_profile.name,)
-                )
-                return
+        if self.modified_modifiers and not save_modifier_config(profile):
+            return False
+        if mappings and not save_profile(profile, mappings):
+            return False
+        if self.modified_comments and not save_mapping_comments(profile):
+            return False
+        return save_haptic_config(profile)
 
-            # Update the original name tracker if profile was renamed
-            if old_name:
-                self.profile_original_names[id(self.current_profile)] = self.current_profile.name
+    def _reload_saved_profile(self):
+        cleanup_old_backups()
+        success, message = DriverManager.reload_driver()
+        if not success:
+            logger.warning("Failed to apply configuration: %s", message)
+        return success, message
 
-            # Save modifier config FIRST (before regular mappings)
-            # This ensures modifiers are properly configured before writing regular mappings
-            modifiers_success = True
-            if self.modified_modifiers:
-                modifiers_success = save_modifier_config(self.current_profile)
+    def _on_save(self):
+        """Handle Save action - save profile changes to config file"""
+        if not self.current_profile:
+            QMessageBox.warning(self, _("No Profile"), _("No profile is currently selected."))
+            return
 
-            # Save the control mappings if any were modified
-            # Filter out buttons that are modifiers (they use base_action instead)
-            mappings_success = True
-            if self.modified_mappings:
-                # Remove any modifier buttons from mappings to avoid conflicts
-                filtered_mappings = {
-                    ctrl: action for ctrl, action in self.modified_mappings.items()
-                    if ctrl not in self.current_profile.modifier_buttons
-                }
-                if filtered_mappings:
-                    mappings_success = save_profile(self.current_profile, filtered_mappings)
+        if not self.is_modified:
+            QMessageBox.information(self, _("No Changes"), _("No changes to save."))
+            return
 
-            # Save comments if any were modified
-            comments_success = True
-            if self.modified_comments:
-                comments_success = save_mapping_comments(self.current_profile)
-
-            # Save haptic config (always save since it's edited via profile settings)
-            haptic_success = save_haptic_config(self.current_profile)
-
-            success = metadata_success and mappings_success and comments_success and modifiers_success and haptic_success
-
-        if success:
+        logger.info(f"Saving profile: {self.current_profile.name}")
+        if self._persist_profile():
             # Clear modified state
             self.modified_mappings = {}
             self.modified_comments = {}
@@ -1101,12 +1014,7 @@ class TuxBoxConfigWindow(QMainWindow):
             # Disable Save button
             self.save_action.setEnabled(False)
 
-            # Clean up old backups
-            cleanup_old_backups()
-
-            # Send SIGHUP to driver to apply new configuration
-            logger.info("Applying configuration changes...")
-            reload_success, reload_message = DriverManager.reload_driver()
+            reload_success, reload_message = self._reload_saved_profile()
 
             if reload_success:
                 logger.info("Configuration applied successfully")
@@ -1117,7 +1025,6 @@ class TuxBoxConfigWindow(QMainWindow):
                     _("Profile '%s' has been saved.\n\nThe new configuration has been applied.\nSwitch to your application to test the new mappings.") % (self.current_profile.name,)
                 )
             else:
-                logger.warning(f"Failed to apply configuration: {reload_message}")
                 self.statusBar().showMessage(_("Profile saved (configuration not applied)"))
                 restart_instructions = DriverManager.get_restart_instructions()
                 QMessageBox.warning(
@@ -1151,6 +1058,8 @@ class TuxBoxConfigWindow(QMainWindow):
         """
         if not action_str or action_str == "none" or action_str == "(none)":
             return _("(unmapped)")
+        if action_str.startswith(PREFIX):
+            return action_str
 
         # Handle simple mouse actions (no modifiers)
         if action_str.startswith("REL_WHEEL:") and "+" not in action_str:
@@ -1640,108 +1549,7 @@ with full GUI configuration support.</p>
             )
 
             if reply == QMessageBox.Save:
-                # Apply all modifications to the profile object first
-                # Apply comments
-                for control_name, comment in self.modified_comments.items():
-                    if comment:
-                        self.current_profile.mapping_comments[control_name] = comment
-                    elif control_name in self.current_profile.mapping_comments:
-                        del self.current_profile.mapping_comments[control_name]
-
-                # Apply modifier configurations
-                for control_name, modifier_config in self.modified_modifiers.items():
-                    if modifier_config.get('is_modifier'):
-                        # Add to modifier_buttons set
-                        self.current_profile.modifier_buttons.add(control_name)
-
-                        # Set base action
-                        base_action = modifier_config.get('base_action', '').strip()
-                        if base_action:
-                            self.current_profile.modifier_base_actions[control_name] = base_action
-                        elif control_name in self.current_profile.modifier_base_actions:
-                            del self.current_profile.modifier_base_actions[control_name]
-
-                        # Set base action comment
-                        base_action_comment = modifier_config.get('base_action_comment', '').strip()
-                        base_action_key = f"{control_name}.base_action"
-                        if base_action_comment:
-                            self.current_profile.mapping_comments[base_action_key] = base_action_comment
-                        elif base_action_key in self.current_profile.mapping_comments:
-                            del self.current_profile.mapping_comments[base_action_key]
-
-                        # Set combos
-                        # First, remove old combos for this modifier
-                        old_combos = [(mod, ctrl) for (mod, ctrl) in self.current_profile.modifier_mappings.keys() if mod == control_name]
-                        for combo_key in old_combos:
-                            del self.current_profile.modifier_mappings[combo_key]
-                            if combo_key in self.current_profile.modifier_combo_comments:
-                                del self.current_profile.modifier_combo_comments[combo_key]
-
-                        # Add new combos
-                        for ctrl, (action, combo_comment) in modifier_config.get('combos', {}).items():
-                            combo_key = (control_name, ctrl)
-                            self.current_profile.modifier_mappings[combo_key] = action
-                            if combo_comment:
-                                self.current_profile.modifier_combo_comments[combo_key] = combo_comment
-                    else:
-                        # is_modifier is False - remove modifier configuration
-                        if control_name in self.current_profile.modifier_buttons:
-                            self.current_profile.modifier_buttons.discard(control_name)
-                        if control_name in self.current_profile.modifier_base_actions:
-                            del self.current_profile.modifier_base_actions[control_name]
-                        base_action_key = f"{control_name}.base_action"
-                        if base_action_key in self.current_profile.mapping_comments:
-                            del self.current_profile.mapping_comments[base_action_key]
-                        # Remove all combos for this modifier
-                        old_combos = [(mod, ctrl) for (mod, ctrl) in self.current_profile.modifier_mappings.keys() if mod == control_name]
-                        for combo_key in old_combos:
-                            del self.current_profile.modifier_mappings[combo_key]
-                            if combo_key in self.current_profile.modifier_combo_comments:
-                                del self.current_profile.modifier_combo_comments[combo_key]
-
-                # Save the changes (both profile metadata and control mappings)
-                from .config_writer import profile_exists_in_config
-                original_name = self.profile_original_names.get(id(self.current_profile), self.current_profile.name)
-                profile_exists = profile_exists_in_config(original_name)
-
-                if not profile_exists:
-                    # This is a new profile - create it
-                    logger.info(f"Creating new profile on close: {self.current_profile.name}")
-                    success = create_new_profile(self.current_profile)
-                else:
-                    # Existing profile - save metadata and mappings
-                    old_name = original_name if original_name != self.current_profile.name else None
-
-                    # Save profile metadata (name, window matching)
-                    metadata_success = save_profile_metadata(self.current_profile, old_name)
-
-                    # Save modifier config FIRST (before regular mappings)
-                    modifiers_success = True
-                    if self.modified_modifiers:
-                        modifiers_success = save_modifier_config(self.current_profile)
-
-                    # Save control mappings
-                    mappings_success = True
-                    if self.modified_mappings:
-                        # Remove any modifier buttons from mappings to avoid conflicts
-                        filtered_mappings = {
-                            ctrl: action for ctrl, action in self.modified_mappings.items()
-                            if ctrl not in self.current_profile.modifier_buttons
-                        }
-                        if filtered_mappings:
-                            mappings_success = save_profile(self.current_profile, filtered_mappings)
-
-                    # Save comments if any were modified
-                    comments_success = True
-                    if self.modified_comments:
-                        comments_success = save_mapping_comments(self.current_profile)
-
-                    # Save haptic config
-                    haptic_success = save_haptic_config(self.current_profile)
-
-                    success = metadata_success and modifiers_success and mappings_success and comments_success and haptic_success
-
-                if not success:
+                if not self._persist_profile():
                     reply2 = QMessageBox.critical(
                         self,
                         _("Save Failed"),
@@ -1753,7 +1561,7 @@ with full GUI configuration support.</p>
                         event.ignore()
                         return
                 else:
-                    cleanup_old_backups()
+                    self._reload_saved_profile()
             elif reply == QMessageBox.Cancel:
                 # Cancel the close
                 event.ignore()
