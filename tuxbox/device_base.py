@@ -15,10 +15,12 @@ import time
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Set, List, Tuple
 
+from evdev.uinput import UInputError
 from evdev import UInput, ecodes as e
 from .config_loader import (
     load_profiles, load_device_config, BUTTON_CODES, parse_action, set_ctrl_key,
-    DEFAULT_CTRL_KEY
+    DEFAULT_CTRL_KEY, create_button_mapping, INVALID_MODIFIER_CONTROLS,
+    KEY_CODE_TO_NAME, REL_CODE_TO_NAME
 )
 from .window_monitor import WindowMonitor, DEFAULT_POLL_INTERVAL
 
@@ -55,6 +57,29 @@ HOLDABLE_BUTTONS = {
     'scroll_click', 'knob_click', 'dial_click',
     'tour'
 }
+
+
+def _combo_release_events(events):
+    """Release pressed keys and mouse buttons while replaying relative events."""
+    releases = []
+    for event_type, code, value in events:
+        if event_type == e.EV_KEY and value == 1:
+            releases.append((event_type, code, 0))
+        else:
+            releases.append((event_type, code, value))
+    return releases
+
+
+def _describe_events(events):
+    parts = []
+    for event_type, code, value in events:
+        if event_type == e.EV_KEY:
+            name = KEY_CODE_TO_NAME.get(code, f"CODE_{code}")
+            state = {0: "RELEASE", 1: "PRESS"}.get(value, f"VAL={value}")
+            parts.append(f"{name}:{state}")
+        elif event_type == e.EV_REL:
+            parts.append(f"{REL_CODE_TO_NAME.get(code, f'REL_{code}')}:{value}")
+    return ', '.join(parts)
 
 
 class GracefulKiller:
@@ -136,7 +161,7 @@ class TuxBoxBase(ABC):
         # On-release button tracking - buttons that fire on release as a tap
         self._on_release_pending: Dict[str, List[Tuple[int, int, int]]] = {}  # control -> deferred events
         # On-release combo tracking - for on_release buttons pressed while modifier active
-        self._on_release_combo_pending: Dict[str, Tuple[str, List]] = {}  # control -> (modifier_name, combo_events)
+        self._on_release_combo_pending: Dict[str, List] = {}
         # On-release modifier tracking - modifier buttons with on_release that need base action on release
         self._on_release_modifier_pending: Dict[str, List[Tuple[int, int, int]]] = {}  # control -> base action events
 
@@ -144,6 +169,7 @@ class TuxBoxBase(ABC):
         device_config = load_device_config(config_path)
         # Must be set before profiles are parsed into key events
         ctrl_key = device_config.get('ctrl_key', DEFAULT_CTRL_KEY)
+        self._ctrl_key = ctrl_key
         set_ctrl_key(ctrl_key)
         if ctrl_key != DEFAULT_CTRL_KEY:
             logger.info(f"Ctrl in mappings is sent as: {ctrl_key}")
@@ -239,6 +265,11 @@ class TuxBoxBase(ABC):
             self.controller.write(*event)
         self.controller.syn()
 
+    def _tap_events(self, events):
+        if events:
+            self._send_events(events)
+            self._send_events([(t, c, 0) for t, c, v in events if t == e.EV_KEY and v == 1])
+
     def _release_previous_buttons(self, new_button: str):
         """Release any previously held buttons (last-wins behavior)
 
@@ -260,6 +291,13 @@ class TuxBoxBase(ABC):
 
             del self.active_button_events[button_name]
             logger.debug(f"Last-wins: released {button_name}")
+
+    def _release_modifier_base_action(self, control_name):
+        for event_type, code, value in self.modifier_base_actions[control_name]:
+            if value == 1:
+                self.controller.write(event_type, code, 0)
+        self.controller.syn()
+        self.base_action_active.discard(control_name)
 
     def get_control_name_from_code(self, data_bytes: bytes) -> Optional[Tuple[str, bool]]:
         """Get control name and press/release state from button code
@@ -304,39 +342,47 @@ class TuxBoxBase(ABC):
 
         return None
 
-    def has_double_press_action(self, control_name: str) -> bool:
-        """Check if a control has a double-press action configured
+    def _track_button_press(self, control, events):
+        if control in HOLDABLE_BUTTONS:
+            self._release_previous_buttons(control)
+            keys = [(t, c, v) for t, c, v in events if t == e.EV_KEY and v == 1]
+            if keys:
+                self.active_button_events[control] = keys
 
-        Args:
-            control_name: Name of the control (e.g., 'top', 'side')
-
-        Returns:
-            True if the control has a double-press action configured
-        """
-        if not self.current_profile:
+    def _handle_double_press(self, control, on_release):
+        """Consume a second press. The first press always uses the normal binding."""
+        action = self.current_profile.double_press_actions.get(control)
+        if not action:
             return False
-        return control_name in self.current_profile.double_press_actions
 
-    def get_double_press_events(self, control_name: str) -> Optional[List]:
-        """Get the parsed events for a double-press action
+        now = time.monotonic()
+        first = self._double_click_first_press.pop(control, None)
+        elapsed_ms = (now - first) * 1000 if first is not None else None
+        if elapsed_ms is not None and elapsed_ms < self.current_profile.double_click_timeout:
+            events = parse_action(action)
+            if events:
+                logger.info("Double-press detected: %s (%.0fms) -> %s",
+                            control, elapsed_ms, _describe_events(events))
+                if on_release:
+                    self._tap_events(events)
+                    if self.is_modifier_button(control):
+                        self.active_modifiers.add(control)
+                else:
+                    self._track_button_press(control, events)
+                    self._double_click_active_events[control] = events
+                    self._send_events(events)
+                return True
 
-        Args:
-            control_name: Name of the control
+        if not on_release:
+            self._double_click_first_press[control] = now
+        return False
 
-        Returns:
-            List of action events for double-press, or None if not configured
-        """
-        if not self.current_profile:
-            return None
-        action_str = self.current_profile.double_press_actions.get(control_name)
-        if action_str:
-            return parse_action(action_str)
-        return None
-
-    def _cancel_double_click_timers(self):
-        """Clear double-click detection state"""
-        self._double_click_first_press.clear()
-        self._double_click_active_events.clear()
+    def _tap_on_release(self, control, events):
+        if events:
+            logger.info("On-release: %s -> %s", control, _describe_events(events))
+        self._tap_events(events)
+        if control in self.current_profile.double_press_actions:
+            self._double_click_first_press[control] = time.monotonic()
 
     def process_button_code(self, data: bytearray):
         """Process button/dial data from TourBox Elite
@@ -350,7 +396,7 @@ class TuxBoxBase(ABC):
         - Routes to combo actions when modifier is held
 
         Implements double-click detection:
-        - If button has double-press action, delays single-press execution
+        - Fires the first action immediately at its configured press or release
         - Detects second press within timeout window
 
         Args:
@@ -361,461 +407,104 @@ class TuxBoxBase(ABC):
         # Convert bytearray to bytes for dict lookup
         data_bytes = bytes(data)
 
-        # Step 0: Handle double-click detection (before other processing)
-        # This intercepts buttons with double-press configured
         control_info = self.get_control_name_from_code(data_bytes)
 
         if control_info:
             control_name, is_press = control_info
 
             # Skip rotary controls - they can't have double-click
-            is_rotary = control_name in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw')
+            is_rotary = control_name in INVALID_MODIFIER_CONTROLS
 
-            # Skip on_release controls - they handle double-press differently (in Step 4)
-            is_on_release = self.current_profile and control_name in self.current_profile.on_release_controls
+            is_on_release = (not is_rotary and self.current_profile and
+                             control_name in self.current_profile.on_release_controls)
+            combo = self.get_modified_action(control_name) if is_press else None
 
-            # Skip if there's an active modifier with a combo for this button - let Step 3 handle it
-            has_active_combo = self.active_modifiers and self.get_modified_action(control_name)
-
-            if not is_rotary and not is_on_release and not has_active_combo and self.has_double_press_action(control_name):
-                if is_press:
-                    # IMMEDIATE FIRE: Check if this is second press (double-press detection)
-                    if control_name in self._double_click_first_press:
-                        elapsed_ms = (time.time() - self._double_click_first_press[control_name]) * 1000
-                        if elapsed_ms < self.current_profile.double_click_timeout:
-                            # Double-press detected! Fire double-press action
-                            del self._double_click_first_press[control_name]
-                            double_events = self.get_double_press_events(control_name)
-                            if double_events:
-                                logger.info(f"Double-press detected: {control_name} ({elapsed_ms:.0f}ms)")
-
-                                # Last-wins: release other buttons first
-                                if control_name in HOLDABLE_BUTTONS:
-                                    self._release_previous_buttons(control_name)
-                                    press_events = [(t, c, v) for t, c, v in double_events
-                                                   if t == e.EV_KEY and v == 1]
-                                    if press_events:
-                                        self.active_button_events[control_name] = press_events
-
-                                # Track for release handling
-                                self._double_click_active_events[control_name] = double_events
-
-                                self._send_events(double_events)
-                            return
-                        else:
-                            # Too slow - treat as new first press
-                            del self._double_click_first_press[control_name]
-
-                    # First press (or new first press after timeout) - track timestamp
-                    # IMMEDIATE FIRE: Execute base action right now (no deferral)
-                    self._double_click_first_press[control_name] = time.time()
-                    logger.debug(f"Double-press tracking started for {control_name}")
-
-                    # Fire base action immediately - bypass modifier deferral logic
-                    if self.is_modifier_button(control_name):
-                        # It's a modifier button with double-press
-                        self.active_modifiers.add(control_name)
-                        if control_name in self.modifier_base_actions:
-                            base_events = self.modifier_base_actions[control_name]
-                            # Fire immediately (no deferral for combos)
-                            press_events = [(t, c, v) for t, c, v in base_events if v == 1]
-                            self._send_events(press_events)
-                            self.base_action_active.add(control_name)
-                            logger.info(f"Immediate fire: modifier {control_name} base action PRESSED")
-                        else:
-                            logger.info(f"Immediate fire: modifier {control_name} (no base action)")
-                    else:
-                        # Regular button with double-press
-                        base_events = self.mapping.get(data_bytes, [])
-                        if base_events:
-                            # Last-wins: release other buttons first
-                            if control_name in HOLDABLE_BUTTONS:
-                                self._release_previous_buttons(control_name)
-                                press_events = [(t, c, v) for t, c, v in base_events
-                                               if t == e.EV_KEY and v == 1]
-                                if press_events:
-                                    self.active_button_events[control_name] = press_events
-
-                            # Fire the base action
-                            self._send_events(base_events)
-                            logger.info(f"Immediate fire: {control_name} base action fired")
-                    return  # Don't fall through - we handled the press
-                else:
-                    # Release event for button with double-press
-                    # NOTE: Do NOT clear first-press timestamp here!
-                    # We need it to persist so second press can detect double-press.
-                    # It gets cleared when: double-press fires, or next press is too late.
-
-                    # Check if this is releasing an active double-press action
-                    if control_name in self._double_click_active_events:
-                        # Release the double-press action keys
-                        double_events = self._double_click_active_events.pop(control_name)
-                        release_events = []
-                        for event_type, event_code, value in double_events:
-                            if event_type == e.EV_KEY and value == 1:
-                                release_events.append((event_type, event_code, 0))
-
-                        if release_events:
-                            logger.info(f"Double-press release: {control_name}")
-                            for event in release_events:
-                                self.controller.write(*event)
-                            self.controller.syn()
-
-                        # Also clear from active_button_events
-                        self.active_button_events.pop(control_name, None)
-                        return
-
-                    # For normal release, fall through to Step 4 to release base action
-
-        # Step 1: Identify control name and press/release state
-        # (already done above, reuse control_info)
-
-        # Step 2: Check if this is a modifier button event
-        if control_info:
-            control_name, is_press = control_info
-
-            if self.is_modifier_button(control_name):
-                # Check for second press of on_release modifier double-press (immediate fire)
-                is_on_release_modifier = (self.current_profile and
-                                          control_name in self.current_profile.on_release_controls)
-                if is_press and is_on_release_modifier and control_name in self._double_click_first_press:
-                    elapsed_ms = (time.time() - self._double_click_first_press[control_name]) * 1000
-                    if elapsed_ms < self.current_profile.double_click_timeout:
-                        # Second press within timeout - fire double action as tap
-                        del self._double_click_first_press[control_name]
-                        dp_events = self.get_double_press_events(control_name)
-                        if dp_events:
-                            logger.info(f"Modifier {control_name} on_release: double-press detected ({elapsed_ms:.0f}ms)")
-                            # Fire as tap (press + release)
-                            self._send_events(dp_events)
-                            for event_type, event_code, value in dp_events:
-                                if event_type == e.EV_KEY and value == 1:
-                                    self.controller.write(event_type, event_code, 0)
-                            self.controller.syn()
-                        # Still track as modifier for potential combos
-                        self.active_modifiers.add(control_name)
-                        return
-                    else:
-                        # Too slow - clear timestamp, treat as new first press
-                        del self._double_click_first_press[control_name]
-
-                # This is a modifier button - but check if it should trigger a combo first
-                # (e.g., Tour is active, Side is pressed, and tour.side combo exists)
-                if is_press and self.active_modifiers:
-                    # Check if any active modifier has a combo for this button
-                    modified_action = self.get_modified_action(control_name)
-                    if modified_action:
-                        # This modifier triggers a combo with an already-active modifier
-                        # Don't treat it as a new modifier - fall through to Step 3
-                        logger.info(f"Modifier {control_name} triggers combo with {self.active_modifiers}")
-                        # Don't return - let Step 3 handle the combo
-                    else:
-                        # No combo with existing modifiers - handle as normal modifier
-                        self.active_modifiers.add(control_name)
-                        logger.info(f"Modifier {control_name} PRESSED, active: {self.active_modifiers}")
-
-                        # Execute base action press if configured
-                        if control_name in self.modifier_base_actions:
-                            events = self.modifier_base_actions[control_name]
-
-                            # Check if this modifier has on_release enabled - defer until release
-                            if self.current_profile and control_name in self.current_profile.on_release_controls:
-                                self._on_release_modifier_pending[control_name] = events
-                                logger.info(f"Modifier {control_name} base action DEFERRED (on_release enabled)")
-                            else:
-                                # Immediate fire - base action fires on press (combos release it if triggered)
-                                press_events = [(t, c, v) for t, c, v in events if v == 1]
-                                self._send_events(press_events)
-                                self.base_action_active.add(control_name)
-                                logger.info(f"Modifier {control_name} base action PRESSED")
-                        else:
-                            logger.info(f"Modifier {control_name} - no base action, tracking state only")
-                        return
-                elif is_press:
-                    # No active modifiers - handle as normal modifier
-                    self.active_modifiers.add(control_name)
-                    logger.info(f"Modifier {control_name} PRESSED, active: {self.active_modifiers}")
-
-                    # Execute base action press if configured
-                    if control_name in self.modifier_base_actions:
-                        events = self.modifier_base_actions[control_name]
-
-                        # Check if this modifier has on_release enabled - defer until release
-                        if self.current_profile and control_name in self.current_profile.on_release_controls:
-                            self._on_release_modifier_pending[control_name] = events
-                            logger.info(f"Modifier {control_name} base action DEFERRED (on_release enabled)")
-                        else:
-                            # Immediate fire - base action fires on press (combos release it if triggered)
-                            press_events = [(t, c, v) for t, c, v in events if v == 1]
-                            self._send_events(press_events)
-                            self.base_action_active.add(control_name)
-                            logger.info(f"Modifier {control_name} base action PRESSED")
-                    else:
-                        logger.info(f"Modifier {control_name} - no base action, tracking state only")
+            if is_press and not combo and not is_rotary and self.current_profile:
+                if self._handle_double_press(control_name, is_on_release):
                     return
-                else:
-                    # Modifier released - only handle if it was tracked as a modifier
-                    # (not if it was used as a combo target)
-                    if control_name in self.active_modifiers:
-                        self.active_modifiers.discard(control_name)
-                        logger.info(f"Modifier {control_name} RELEASED, active: {self.active_modifiers}")
-
-                        # Check if this is an on_release modifier - fire base action as tap if no combo used
-                        if control_name in self._on_release_modifier_pending:
-                            events = self._on_release_modifier_pending.pop(control_name)
-                            # Only fire if no combo was used
-                            if control_name not in self.combo_used:
-                                # Fire base action immediately as tap (immediate fire for on_release)
-                                self._send_events(events)
-                                # Immediately send release events
-                                for event_type, event_code, value in events:
-                                    if event_type == e.EV_KEY and value == 1:
-                                        self.controller.write(event_type, event_code, 0)
-                                self.controller.syn()
-
-                                # Check if control has double-press action configured - track for detection
-                                dp_action = self.current_profile.double_press_actions.get(control_name, "") if self.current_profile else ""
-                                if dp_action:
-                                    # Track timestamp for double-press detection on next press
-                                    self._double_click_first_press[control_name] = time.time()
-                                    logger.info(f"Modifier {control_name} on_release: fired base action as tap, tracking for double-press")
-                                else:
-                                    logger.info(f"Modifier {control_name} on_release: fired base action as tap")
-                            else:
-                                logger.info(f"Modifier {control_name} on_release: combo was used, skipping base action")
-                            # Reset combo usage tracking
-                            self.combo_used.discard(control_name)
-                            return
-
-                        # Release base action if it's still active (wasn't released by combo)
-                        if control_name in self.base_action_active:
-                            events = self.modifier_base_actions[control_name]
-                            # Send release events
-                            for event_type, event_code, value in events:
-                                if value == 1:  # Was a press event, send release
-                                    self.controller.write(event_type, event_code, 0)
-                            self.controller.syn()
-                            self.base_action_active.discard(control_name)
-                            logger.info(f"Modifier {control_name} base action RELEASED")
-
-                        # Reset combo usage tracking
-                        self.combo_used.discard(control_name)
-                        return
-                    # If not in active_modifiers, it was a combo target - fall through to Step 3
-
-        # Step 3: Check for modified action (combo)
-        if control_info:
-            control_name, is_press = control_info
-
-            # Check for pending on_release combo (fire as tap on release)
-            if not is_press and control_name in self._on_release_combo_pending:
-                modifier_name, combo_events = self._on_release_combo_pending.pop(control_name)
-                # Fire combo as tap (press + release)
-                # Send press events
-                self._send_events(combo_events)
-                # Immediately send release events
-                for event_type, event_code, value in combo_events:
-                    if event_type == e.EV_KEY and value == 1:
-                        self.controller.write(event_type, event_code, 0)
-                self.controller.syn()
-                logger.info(f"On-release combo: fired {modifier_name}.{control_name} as tap")
+            if not is_press and control_name in self._double_click_active_events:
+                events = self._double_click_active_events.pop(control_name)
+                self._send_events([(t, c, 0) for t, c, v in events if t == e.EV_KEY and v == 1])
+                self.active_button_events.pop(control_name, None)
                 return
 
-            # Check for active combo first (for release when modifier is already released)
-            if not is_press and control_name in self.active_combo_events:
-                # Use tracked events for release
-                tracked_events = self.active_combo_events.pop(control_name)
-                events_to_send = []
-                for event_type, event_code, value in tracked_events:
-                    if event_type == e.EV_KEY and value == 1:
-                        events_to_send.append((event_type, event_code, 0))
-                    else:
-                        events_to_send.append((event_type, event_code, value))
-
-                # Log and send
-                event_desc = []
-                for event_type, event_code, value in events_to_send:
-                    if event_type == e.EV_KEY:
-                        key_name = next((k for k, v in e.__dict__.items() if (k.startswith('KEY_') or k.startswith('BTN_')) and v == event_code), f"CODE_{event_code}")
-                        action = "PRESS" if value == 1 else "RELEASE" if value == 0 else f"VAL={value}"
-                        event_desc.append(f"{key_name}:{action}")
-                logger.info(f"Combo release (tracked): {control_name} -> {', '.join(event_desc)}")
-
-                for event in events_to_send:
-                    self.controller.write(*event)
-                self.controller.syn()
-                return
-
-            modified_action = self.get_modified_action(control_name)
-
-            if modified_action:
-                # Execute combo action instead of normal action
-                modifier_name = next(iter(self.active_modifiers))
-
+            if self.is_modifier_button(control_name) and not combo:
                 if is_press:
-                    # Check if this is an on_release control - defer combo until release
-                    if self.current_profile and control_name in self.current_profile.on_release_controls:
-                        # Store combo for later execution on release
-                        self._on_release_combo_pending[control_name] = (modifier_name, modified_action)
-                        # Clear double-press tracking and release base action if active
-                        self._double_click_first_press.pop(modifier_name, None)
-                        if modifier_name in self.base_action_active:
-                            base_events = self.modifier_base_actions[modifier_name]
-                            for event_type, event_code, value in base_events:
-                                if value == 1:
-                                    self.controller.write(event_type, event_code, 0)
-                            self.controller.syn()
-                            self.base_action_active.discard(modifier_name)
-                        self.combo_used.add(modifier_name)
-                        logger.info(f"On-release combo: deferred {modifier_name}.{control_name}")
-                        return
+                    self.active_modifiers.add(control_name)
+                    logger.info("Modifier %s PRESSED", control_name)
+                    events = self.modifier_base_actions.get(control_name, [])
+                    if is_on_release:
+                        self._on_release_modifier_pending[control_name] = events
+                    elif events:
+                        presses = [(t, c, v) for t, c, v in events if v == 1]
+                        logger.info("Modifier %s base action -> %s", control_name, _describe_events(presses))
+                        self._send_events(presses)
+                        self.base_action_active.add(control_name)
+                    return
 
-                    # Combo button pressed - clear double-press tracking for modifier
-                    self._double_click_first_press.pop(modifier_name, None)
+                if control_name in self.active_modifiers:
+                    self.active_modifiers.remove(control_name)
+                    logger.info("Modifier %s RELEASED", control_name)
+                    pending = self._on_release_modifier_pending.pop(control_name, None)
+                    if pending is not None and control_name not in self.combo_used:
+                        self._tap_on_release(control_name, pending)
+                    if control_name in self.base_action_active:
+                        self._release_modifier_base_action(control_name)
+                    self.combo_used.discard(control_name)
+                    return
 
-                    # Combo button pressed - release base action if already active
-                    if modifier_name in self.base_action_active:
-                        # Release the base action first
-                        base_events = self.modifier_base_actions[modifier_name]
-                        for event_type, event_code, value in base_events:
-                            if value == 1:  # Was a press, send release
-                                self.controller.write(event_type, event_code, 0)
-                        self.controller.syn()
-                        self.base_action_active.discard(modifier_name)
-                        logger.info(f"Cancelled base action for {modifier_name} (combo triggered)")
-
-                    # Mark that combo was used
-                    self.combo_used.add(modifier_name)
-
-                    # Track combo events for release (in case modifier is released first)
-                    self.active_combo_events[control_name] = modified_action
-
-                    # Send combo press
-                    events_to_send = modified_action
-                else:
-                    # Combo button released - send combo release
-                    # Also remove from tracking
-                    self.active_combo_events.pop(control_name, None)
-                    events_to_send = []
-                    for event_type, event_code, value in modified_action:
-                        if event_type == e.EV_KEY and value == 1:
-                            # Convert press to release
-                            events_to_send.append((event_type, event_code, 0))
-                        else:
-                            # Keep other events as-is
-                            events_to_send.append((event_type, event_code, value))
-
-                # Log the actual events being sent
-                event_desc = []
-                for event_type, event_code, value in events_to_send:
-                    if event_type == e.EV_KEY:
-                        key_name = next((k for k, v in e.__dict__.items() if (k.startswith('KEY_') or k.startswith('BTN_')) and v == event_code), f"CODE_{event_code}")
-                        action = "PRESS" if value == 1 else "RELEASE" if value == 0 else f"VAL={value}"
-                        event_desc.append(f"{key_name}:{action}")
-                logger.info(f"Combo: {modifier_name}.{control_name} -> {', '.join(event_desc)}")
-
-                self._send_events(events_to_send)
+            # Release the binding chosen at press time, even if modifiers changed.
+            if not is_press and control_name in self._on_release_combo_pending:
+                events = self._on_release_combo_pending.pop(control_name)
+                logger.info("On-release combo: %s -> %s", control_name, _describe_events(events))
+                self._tap_events(events)
+                return
+            if not is_press and control_name in self.active_combo_events:
+                events = _combo_release_events(self.active_combo_events.pop(control_name))
+                if events:
+                    logger.info("Combo release: %s -> %s", control_name, _describe_events(events))
+                self._send_events(events)
                 return
 
-        # Step 4: Execute normal action (no modifier or no combo mapping)
+            if combo:
+                modifier = next(iter(self.active_modifiers))
+                self._double_click_first_press.pop(modifier, None)
+                self._double_click_first_press.pop(control_name, None)
+                if modifier in self.base_action_active:
+                    self._release_modifier_base_action(modifier)
+                self.combo_used.add(modifier)
+                logger.info("Combo: %s.%s -> %s%s", modifier, control_name, _describe_events(combo),
+                            " (on release)" if is_on_release else "")
+                if is_on_release:
+                    self._on_release_combo_pending[control_name] = combo
+                else:
+                    if not is_rotary:
+                        self.active_combo_events[control_name] = combo
+                    self._send_events(combo)
+                return
+
+        # Normal action
         if data_bytes:
             mapping = self.mapping.get(data_bytes, [])
+            if control_info and is_on_release:
+                control_name, is_press = control_info
+                if is_press:
+                    self._on_release_pending[control_name] = [
+                        (t, c, v) for t, c, v in mapping
+                        if (t == e.EV_KEY and v == 1) or t == e.EV_REL
+                    ]
+                elif control_name in self._on_release_pending:
+                    self._tap_on_release(control_name, self._on_release_pending.pop(control_name))
+                return
+
             if mapping:
-                # Check for on_release controls - defer action until release
-                if control_info and self.current_profile:
-                    control_name, is_press = control_info
-                    if control_name in self.current_profile.on_release_controls:
-                        if is_press:
-                            # Check if this is a second press (double-press detection with immediate fire)
-                            if control_name in self._double_click_first_press:
-                                elapsed_ms = (time.time() - self._double_click_first_press[control_name]) * 1000
-                                if elapsed_ms < self.current_profile.double_click_timeout:
-                                    # Second press within timeout - fire double action as tap
-                                    del self._double_click_first_press[control_name]
-                                    double_events = self.get_double_press_events(control_name)
-                                    if double_events:
-                                        logger.info(f"On-release double-press detected: {control_name} ({elapsed_ms:.0f}ms)")
-                                        # Fire double action as tap
-                                        self._send_events(double_events)
-                                        # Immediately send release events
-                                        release_events = [(t, c, 0) for t, c, v in double_events
-                                                         if t == e.EV_KEY and v == 1]
-                                        if release_events:
-                                            for event in release_events:
-                                                self.controller.write(*event)
-                                            self.controller.syn()
-                                    return
-                                else:
-                                    # Too slow - clear timestamp, treat as new first press
-                                    del self._double_click_first_press[control_name]
-
-                            # First press - store events for later (both KEY and REL events)
-                            press_events = [(t, c, v) for t, c, v in mapping
-                                           if (t == e.EV_KEY and v == 1) or t == e.EV_REL]
-                            if press_events:
-                                self._on_release_pending[control_name] = press_events
-                                logger.info(f"On-release: deferred {control_name} press")
-                            return  # Don't execute action yet
-                        else:
-                            # Release - check if has double_press configured
-                            if control_name in self._on_release_pending:
-                                pending_events = self._on_release_pending.pop(control_name)
-
-                                # Fire tap immediately (immediate fire for on_release)
-                                # Build press events (KEY events get press value, REL events use stored value)
-                                press_events = []
-                                for event_type, event_code, value in pending_events:
-                                    if event_type == e.EV_KEY:
-                                        press_events.append((event_type, event_code, 1))
-                                    elif event_type == e.EV_REL:
-                                        press_events.append((event_type, event_code, value))
-                                self._send_events(press_events)
-                                # Immediately send release events (only for KEY events, not REL)
-                                for event_type, event_code, value in pending_events:
-                                    if event_type == e.EV_KEY:
-                                        self.controller.write(event_type, event_code, 0)
-                                self.controller.syn()
-
-                                # Check if this control has double-press configured - track for detection
-                                if self.has_double_press_action(control_name):
-                                    self._double_click_first_press[control_name] = time.time()
-                                    logger.info(f"On-release: fired {control_name} as tap, tracking for double-press")
-                                else:
-                                    logger.info(f"On-release: fired {control_name} as tap")
-                                return
-                            # No pending events, nothing to do
-                            return
-
-                # Last-wins behavior: release previously held buttons when a new one is pressed
-                if control_info and control_info[0] in HOLDABLE_BUTTONS:
-                    control_name, is_press = control_info
-
+                if control_info:
                     if is_press:
-                        # Release any other held buttons first
-                        self._release_previous_buttons(control_name)
-
-                        # Track this button's press events for later release
-                        press_events = [(t, c, v) for t, c, v in mapping
-                                       if t == e.EV_KEY and v == 1]
-                        if press_events:
-                            self.active_button_events[control_name] = press_events
+                        self._track_button_press(control_name, mapping)
                     else:
-                        # Button released - stop tracking it
                         self.active_button_events.pop(control_name, None)
 
-                # Log the actual events being sent
-                event_desc = []
-                for event_type, event_code, value in mapping:
-                    if event_type == e.EV_KEY:
-                        key_name = next((k for k, v in e.__dict__.items() if (k.startswith('KEY_') or k.startswith('BTN_')) and v == event_code), f"CODE_{event_code}")
-                        action = "PRESS" if value == 1 else "RELEASE" if value == 0 else f"VAL={value}"
-                        event_desc.append(f"{key_name}:{action}")
-                    elif event_type == e.EV_REL:
-                        rel_name = next((k for k, v in e.__dict__.items() if k.startswith('REL_') and v == event_code), f"REL_{event_code}")
-                        event_desc.append(f"{rel_name}:{value}")
-                logger.info(f"{data_bytes.hex()} -> {', '.join(event_desc)}")
-
-                # Send input events to virtual device
+                logger.info("%s -> %s", data_bytes.hex(), _describe_events(mapping))
                 self._send_events(mapping)
             elif control_info:
                 # Recognized control, just not bound in the active profile.
@@ -840,82 +529,61 @@ class TuxBoxBase(ABC):
         Args:
             profile: Profile object to switch to
         """
-        if profile == self.current_profile:
+        if profile == self.current_profile and self.controller:
             return
 
-        self.current_profile = profile
-        self.mapping = profile.mapping
-
-        # Load modifier configuration
-        self.modifier_buttons = profile.modifier_buttons
-        self.active_modifiers.clear()  # Clear modifier state when switching
-        self.base_action_active.clear()  # Clear base action state
-        self.combo_used.clear()  # Clear combo usage tracking
-        self.active_button_events.clear()  # Clear last-wins button tracking
-        self.active_combo_events.clear()  # Clear active combo tracking
-        self._on_release_pending.clear()  # Clear on-release pending state
-        self._on_release_combo_pending.clear()  # Clear on-release combo pending state
-        self._on_release_modifier_pending.clear()  # Clear on-release modifier pending state
-        self._cancel_double_click_timers()  # Cancel any pending double-click timers
-
-        # Convert modifier mappings from action strings to events
-        self.modifier_mappings = {}
-        logger.info(f"Converting {len(profile.modifier_mappings)} modifier mappings from strings to events")
-        for (modifier, control), action_str in profile.modifier_mappings.items():
-            events = parse_action(action_str)
-            logger.info(f"  Parsing combo {modifier}.{control} = '{action_str}' -> {events}")
-            # For rotary controls, add press+release cycle
-            if control in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw'):
-                # Create release events
-                release_events = []
-                for event_type, event_code, value in events:
-                    if event_type == e.EV_KEY:
-                        release_events.append((event_type, event_code, 0))
-                self.modifier_mappings[(modifier, control)] = events + release_events
-            else:
-                self.modifier_mappings[(modifier, control)] = events
-            # Log the final stored events with key names
-            for event_type, event_code, value in self.modifier_mappings[(modifier, control)]:
-                if event_type == e.EV_KEY:
-                    key_name = next((k for k, v in e.__dict__.items() if (k.startswith('KEY_') or k.startswith('BTN_')) and v == event_code), f"CODE_{event_code}")
-                    logger.info(f"  Event: {key_name} (code={event_code}) value={value}")
-
-        # Convert base actions from action strings to events
-        self.modifier_base_actions = {}
-        for modifier, action_str in profile.modifier_base_actions.items():
-            self.modifier_base_actions[modifier] = parse_action(action_str)
-
-        # Resolve per-profile modifier_delay (profile value > global > 0)
-        if profile.modifier_delay is not None:
-            self.modifier_delay = profile.modifier_delay
-            logger.info(f"  Per-profile modifier_delay: {self.modifier_delay}ms")
-        else:
-            self.modifier_delay = self._global_modifier_delay
-
-        # Print profile switch to console
+        try:
+            self._apply_profile(profile)
+        except (OSError, UInputError):
+            if not self.controller:
+                raise
+            logger.exception("Could not switch to profile %s", profile.name)
+            return
         print(f"\nSwitched to profile: {profile.name}")
-        logger.info(f"Switched to profile: {profile.name}")
+        logger.info("Switched to profile: %s", profile.name)
         if self.modifier_buttons:
             logger.info(f"  Modifiers active: {', '.join(self.modifier_buttons)}")
 
-        # Check if capabilities changed
-        if profile.capabilities != self.capabilities:
-            logger.info("Profile has different capabilities - recreating virtual input device")
-            self.capabilities = profile.capabilities
+    def _apply_profile(self, profile, global_delay=None):
+        combos = {}
+        for (modifier, control), action in profile.modifier_mappings.items():
+            press, release = create_button_mapping(action)
+            # Rotaries have no separate release notification.
+            combos[modifier, control] = press + release if control in INVALID_MODIFIER_CONTROLS else press
+        base_actions = {
+            modifier: parse_action(action)
+            for modifier, action in profile.modifier_base_actions.items()
+        }
 
-            # Close old controller if exists
-            if self.controller:
-                self.controller.close()
+        old_controller = self.controller
+        new_controller = old_controller
+        if not old_controller or profile.capabilities != self.capabilities:
+            new_controller = self.create_virtual_device(profile.capabilities)
 
-            # Create new controller with updated capabilities
-            self.controller = UInput(
-                self.capabilities,
-                name=self.device_name,
-                vendor=0xC251,
-                product=0x2005
-            )
-            dev_path = self.controller.device.path if self.controller.device else "unknown"
-            logger.debug(f"Virtual input device recreated: {dev_path}")
+        try:
+            self.clear_modifier_state()
+        except (OSError, UInputError):
+            if new_controller is not old_controller:
+                new_controller.close()
+            raise
+
+        self.controller = new_controller
+        self.capabilities = profile.capabilities
+        self.current_profile = profile
+        self.mapping = profile.mapping
+        self.modifier_buttons = profile.modifier_buttons
+        self.modifier_mappings = combos
+        self.modifier_base_actions = base_actions
+        if global_delay is not None:
+            self._global_modifier_delay = global_delay
+        self.modifier_delay = (profile.modifier_delay if profile.modifier_delay is not None
+                               else self._global_modifier_delay)
+
+        if old_controller and old_controller is not new_controller:
+            try:
+                old_controller.close()
+            except (OSError, UInputError):
+                logger.exception("Could not close the previous virtual device")
 
     def reload_config_mappings(self):
         """Reload configuration from file and update mappings
@@ -927,88 +595,23 @@ class TuxBoxBase(ABC):
         logger.info("Reloading configuration from file")
 
         try:
-            # Remember current profile name
-            current_profile_name = self.current_profile.name if self.current_profile else 'default'
+            name = self.current_profile.name if self.current_profile else 'default'
+            config = load_device_config(self.config_path)
+            ctrl_key = config.get('ctrl_key', DEFAULT_CTRL_KEY)
+            # Both profile loading and modifier parsing use the global Ctrl mapping.
+            set_ctrl_key(ctrl_key)
+            profiles = load_profiles(self.config_path)
+            if not profiles:
+                raise ValueError("No profiles found in config")
 
-            # Reload device config first: ctrl_key affects how profiles parse
-            device_config = load_device_config(self.config_path)
-            set_ctrl_key(device_config.get('ctrl_key', DEFAULT_CTRL_KEY))
+            current = next((p for p in profiles if p.name == name), None)
+            if current is None:
+                current = next((p for p in profiles if p.name == 'default'), profiles[0])
+                logger.warning("Profile '%s' not found, using '%s'", name, current.name)
 
-            # Reload profiles from config
-            new_profiles = load_profiles(self.config_path)
-
-            if not new_profiles:
-                logger.error("Failed to reload config - no profiles found")
-                print("Failed to reload: No profiles found in config")
-                return
-
-            self.profiles = new_profiles
-            logger.info(f"Reloaded {len(self.profiles)} profiles")
-
-            # Reload global modifier_delay from device config
-            self._global_modifier_delay = device_config.get('modifier_delay', 0)
-
-            # Find the current profile in the new profiles
-            new_current_profile = next((p for p in self.profiles if p.name == current_profile_name), None)
-
-            if not new_current_profile:
-                # Current profile no longer exists, fall back to default or first profile
-                logger.warning(f"Profile '{current_profile_name}' not found after reload")
-                new_current_profile = next((p for p in self.profiles if p.name == 'default'), self.profiles[0])
-                print(f"Profile '{current_profile_name}' not found, using '{new_current_profile.name}'")
-
-            # Update current profile and mapping
-            self.current_profile = new_current_profile
-            self.mapping = new_current_profile.mapping
-
-            # Reload modifier configuration
-            self.modifier_buttons = new_current_profile.modifier_buttons
-            self.active_modifiers.clear()  # Clear modifier state on reload
-
-            # Convert modifier mappings from action strings to events
-            self.modifier_mappings = {}
-            for (modifier, control), action_str in new_current_profile.modifier_mappings.items():
-                events = parse_action(action_str)
-                # For rotary controls, add press+release cycle
-                if control in ('scroll_up', 'scroll_down', 'knob_cw', 'knob_ccw', 'dial_cw', 'dial_ccw'):
-                    release_events = []
-                    for event_type, event_code, value in events:
-                        if event_type == e.EV_KEY:
-                            release_events.append((event_type, event_code, 0))
-                    self.modifier_mappings[(modifier, control)] = events + release_events
-                else:
-                    self.modifier_mappings[(modifier, control)] = events
-
-            # Convert base actions from action strings to events
-            self.modifier_base_actions = {}
-            for modifier, action_str in new_current_profile.modifier_base_actions.items():
-                self.modifier_base_actions[modifier] = parse_action(action_str)
-
-            # Resolve per-profile modifier_delay (profile value > global > 0)
-            if new_current_profile.modifier_delay is not None:
-                self.modifier_delay = new_current_profile.modifier_delay
-                logger.info(f"Per-profile modifier_delay: {self.modifier_delay}ms")
-            else:
-                self.modifier_delay = self._global_modifier_delay
-
-            # Check if capabilities changed
-            if new_current_profile.capabilities != self.capabilities:
-                logger.info("Capabilities changed - recreating virtual input device")
-                self.capabilities = new_current_profile.capabilities
-
-                # Close old controller
-                if self.controller:
-                    self.controller.close()
-
-                # Create new controller with updated capabilities
-                self.controller = UInput(
-                    self.capabilities,
-                    name=self.device_name,
-                    vendor=0xC251,
-                    product=0x2005
-                )
-                dev_path = self.controller.device.path if self.controller.device else "unknown"
-                logger.debug(f"Virtual input device recreated: {dev_path}")
+            self._apply_profile(current, config.get('modifier_delay', 0))
+            self.profiles = profiles
+            self._ctrl_key = ctrl_key
 
             print(f"Configuration reloaded successfully - using profile: {self.current_profile.name}")
             if self.modifier_buttons:
@@ -1016,6 +619,7 @@ class TuxBoxBase(ABC):
             logger.info(f"Configuration reload complete - active profile: {self.current_profile.name}")
 
         except Exception as ex:
+            set_ctrl_key(self._ctrl_key)
             logger.error(f"Error reloading config: {ex}", exc_info=True)
             print(f"Error reloading config: {ex}")
 
@@ -1055,27 +659,43 @@ class TuxBoxBase(ABC):
             await self.send_haptic_config()
 
     def clear_modifier_state(self):
-        """Clear all modifier state - call on disconnect to prevent stuck keys"""
+        """Release held keys and discard gestures tied to the old connection or profile."""
+        if self.controller:
+            held_actions = [
+                *self.active_button_events.values(),
+                *self.active_combo_events.values(),
+                *self._double_click_active_events.values(),
+                *(self.modifier_base_actions[control] for control in self.base_action_active),
+            ]
+            held_keys = {code for events in held_actions for event_type, code, value in events
+                         if event_type == e.EV_KEY and value == 1}
+            for code in sorted(held_keys):
+                self.controller.write(e.EV_KEY, code, 0)
+            if held_keys:
+                self.controller.syn()
+
         self.active_modifiers.clear()
         self.base_action_active.clear()
         self.combo_used.clear()
-        self.active_button_events.clear()  # Clear last-wins button tracking
-        self.active_combo_events.clear()  # Clear active combo tracking
-        self._cancel_double_click_timers()  # Cancel any pending double-click timers
+        self.active_button_events.clear()
+        self.active_combo_events.clear()
+        self._on_release_pending.clear()
+        self._on_release_combo_pending.clear()
+        self._on_release_modifier_pending.clear()
+        self._double_click_first_press.clear()
+        self._double_click_active_events.clear()
 
-    def create_virtual_device(self):
-        """Create the virtual input device (uinput)
-
-        Should be called after loading profiles and setting capabilities.
-        """
+    def create_virtual_device(self, capabilities):
+        """Open a virtual input device for the given capabilities."""
         logger.info("Creating virtual input device...")
-        self.controller = UInput(
-            self.capabilities,
+        controller = UInput(
+            capabilities,
             name=self.device_name,
             vendor=0xC251,
             product=0x2005
         )
         logger.info("Virtual input device created")
+        return controller
 
     def cleanup(self):
         """Clean up resources - close virtual device"""

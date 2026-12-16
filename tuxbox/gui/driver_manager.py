@@ -9,6 +9,7 @@ import subprocess
 import logging
 import shutil
 import os
+import signal
 from pathlib import Path
 from typing import Tuple, Optional
 
@@ -223,20 +224,17 @@ class DriverManager:
                 logger.warning("No driver process found to reload")
                 return False, _("Driver is not running")
 
-            # Send SIGHUP to each driver process
+            failures = []
             for pid in pids:
                 try:
-                    subprocess.run(
-                        ['kill', '-HUP', pid],
-                        capture_output=True,
-                        text=True,
-                        timeout=5
-                    )
-                    logger.info(f"Sent SIGHUP to driver process {pid}")
-                except Exception as e:
-                    logger.warning(f"Failed to send SIGHUP to {pid}: {e}")
+                    os.kill(int(pid), signal.SIGHUP)
+                except OSError as error:
+                    failures.append(f"{pid}: {error.strerror}")
+                else:
+                    logger.info("Sent SIGHUP to driver process %s", pid)
 
-            logger.info("Configuration reload signal sent successfully")
+            if failures:
+                return False, _("Could not signal driver process: %s") % ', '.join(failures)
             return True, _("Configuration applied")
 
         except Exception as e:

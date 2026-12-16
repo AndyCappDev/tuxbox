@@ -341,6 +341,9 @@ def create_button_mapping(press_action: str, release_action: str = None) -> Tupl
     return press_events, release_events
 
 
+DEFAULT_MAPPINGS_PATH = os.path.join(os.path.dirname(__file__), 'default_mappings.conf')
+
+
 def get_config_path(config_path: str = None) -> str:
     """Find config file path
 
@@ -380,7 +383,7 @@ def get_config_path(config_path: str = None) -> str:
         os.path.expanduser('~/.config/tourbox/config.conf'),  # Pre-v3 legacy path
         os.path.expanduser('~/.config/tourbox/mappings.conf'),  # Pre-v3 legacy path
         '/etc/tuxbox/mappings.conf',  # System-wide config
-        os.path.join(os.path.dirname(__file__), 'default_mappings.conf'),  # Built-in fallback
+        DEFAULT_MAPPINGS_PATH,  # Built-in fallback
     ])
 
     for path in default_paths:
