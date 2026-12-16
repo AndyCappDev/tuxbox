@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from evdev import ecodes as e
 
-# Import from existing driver code
+from tuxbox.command_action import COMMAND_EVENT, PREFIX, format_command
 from tuxbox.config_loader import Profile, BUTTON_CODES
 
 from tuxbox.gui.ui_constants import TABLE_ROW_HEIGHT_MULTIPLIER
@@ -153,8 +153,6 @@ class ControlsList(QWidget):
                 logger.warning(f"Empty action text for {control_name}, using '(unmapped)'")
                 action_text = _("(unmapped)")
 
-            logger.debug(f"Control {control_name}: '{action_text}'")
-
             action_item = QTableWidgetItem(action_text)
             action_item.setFlags(action_item.flags() & ~Qt.ItemIsEditable)
             action_item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -239,18 +237,15 @@ class ControlsList(QWidget):
                 return _("(unmapped)")
 
             events = profile.mapping[press_code]
-            logger.debug(f"Control {control_name}: events={events}")
-
-            if not events:
-                return _("(unmapped)")
 
             # Convert events to readable text
             parts = []
             rel_event = None  # Track if we have a REL event
 
             for event_type, event_code, value in events:
-                logger.debug(f"  Event: type={event_type}, code={event_code}, value={value}")
-                if event_type == e.EV_KEY and value == 1:  # Key press
+                if event_type == COMMAND_EVENT:
+                    parts.append(format_command(event_code))
+                elif event_type == e.EV_KEY and value == 1:  # Key press
                     key_name = self._get_key_name(event_code, display_hints)
                     logger.debug(f"    Key name: {key_name}")
                     parts.append(key_name)
@@ -275,7 +270,7 @@ class ControlsList(QWidget):
                 else:
                     result = rel_readable
             else:
-                result = "+".join(parts) if parts else _("(unmapped)")
+                result = "+".join(parts) or profile.invalid_command_mappings.get(control_name) or _("(unmapped)")
 
             # Check for double-press action
             if control_name in profile.double_press_actions:
@@ -283,7 +278,6 @@ class ControlsList(QWidget):
                 dp_readable = self._parse_action_string_to_readable(dp_action, display_hints)
                 result = f"{result} (2×: {dp_readable})"
 
-            logger.debug(f"Control {control_name}: final result='{result}'")
             return result
 
         except Exception as ex:
@@ -302,6 +296,8 @@ class ControlsList(QWidget):
         """
         if not action_str or action_str == "none":
             return _("(none)")
+        if action_str.startswith(PREFIX):
+            return action_str
 
         # Handle simple REL events (scroll, no modifiers)
         if action_str.startswith("REL_") and "+" not in action_str:

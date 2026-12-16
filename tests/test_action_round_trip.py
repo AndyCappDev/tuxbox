@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from tuxbox.config_loader import (
-    BUTTON_CODES, KEY_NAMES, LEGACY_KEY_ALIASES, REL_NAMES,
+    BUTTON_CODES, KEY_NAMES, LEGACY_KEY_ALIASES, REL_NAMES, Profile,
     create_button_mapping, load_profiles_from_legacy_file, parse_action,
 )
 from tuxbox.gui import config_writer
@@ -67,9 +67,9 @@ def test_main_window_keeps_action(action):
     """The action handed to the editor when a control is selected"""
     from tuxbox.gui.main_window import TuxBoxConfigWindow
 
-    profile = SimpleNamespace(
+    profile = Profile(
+        name='test',
         mapping={bytes([BUTTON_CODES['side'][0]]): parse_action(action)},
-        modifier_buttons=set(),
     )
     window = SimpleNamespace(modified_mappings={}, current_profile=profile)
     result = TuxBoxConfigWindow._get_raw_action_string(window, 'side')
