@@ -17,10 +17,11 @@ from typing import Optional, Dict, Set, List, Tuple
 
 from evdev.uinput import UInputError
 from evdev import UInput, ecodes as e
+from .command_action import COMMAND_EVENT, runner as command_runner
 from .config_loader import (
     load_profiles, load_device_config, BUTTON_CODES, parse_action, set_ctrl_key,
     DEFAULT_CTRL_KEY, create_button_mapping, INVALID_MODIFIER_CONTROLS,
-    KEY_CODE_TO_NAME, REL_CODE_TO_NAME
+    ActionEvent, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
 )
 from .window_monitor import WindowMonitor, DEFAULT_POLL_INTERVAL
 
@@ -62,7 +63,9 @@ HOLDABLE_BUTTONS = {
 def _describe_events(events):
     parts = []
     for event_type, code, value in events:
-        if event_type == e.EV_KEY:
+        if event_type == COMMAND_EVENT:
+            parts.append("<command>")
+        elif event_type == e.EV_KEY:
             name = KEY_CODE_TO_NAME.get(code, f"CODE_{code}")
             state = {0: "RELEASE", 1: "PRESS"}.get(value, f"VAL={value}")
             parts.append(f"{name}:{state}")
@@ -137,22 +140,22 @@ class TuxBoxBase(ABC):
 
         # Last-wins button state tracking
         # Maps button_name -> list of (event_type, event_code, value) press events
-        self.active_button_events: Dict[str, List[Tuple[int, int, int]]] = {}
+        self.active_button_events: Dict[str, List[ActionEvent]] = {}
 
         # Active combo tracking - for proper release when modifier is released first
         # Maps combo_target_button -> list of (event_type, event_code, value) press events
-        self.active_combo_events: Dict[str, List[Tuple[int, int, int]]] = {}
+        self.active_combo_events: Dict[str, List[ActionEvent]] = {}
 
         # Double-click state tracking (immediate fire - no timer-based deferral)
         self._double_click_first_press: Dict[str, float] = {}  # control -> timestamp of first press
         self._double_click_active_events: Dict[str, List] = {}  # control -> active double-press events (for release)
 
         # On-release button tracking - buttons that fire on release as a tap
-        self._on_release_pending: Dict[str, List[Tuple[int, int, int]]] = {}  # control -> deferred events
+        self._on_release_pending: Dict[str, List[ActionEvent]] = {}  # control -> deferred events
         # On-release combo tracking - for on_release buttons pressed while modifier active
         self._on_release_combo_pending: Dict[str, List] = {}
         # On-release modifier tracking - modifier buttons with on_release that need base action on release
-        self._on_release_modifier_pending: Dict[str, List[Tuple[int, int, int]]] = {}  # control -> base action events
+        self._on_release_modifier_pending: Dict[str, List[ActionEvent]] = {}  # control -> base action events
 
         # Load device config for modifier_delay and ctrl_key settings
         device_config = load_device_config(config_path)
@@ -187,7 +190,7 @@ class TuxBoxBase(ABC):
         """
         return control_name in self.modifier_buttons
 
-    def _send_events(self, events: List[Tuple[int, int, int]]):
+    def _send_events(self, events: List[ActionEvent]):
         """Send events to the virtual input device with optional modifier delay
 
         If the batch contains a modifier key press (Ctrl/Shift/Alt/Meta) along
@@ -206,7 +209,15 @@ class TuxBoxBase(ABC):
         Args:
             events: List of (event_type, event_code, value) tuples
         """
-        if not events or not self.controller:
+        if not events:
+            return
+        # A command occupies the whole action.
+        event_type, code, value = events[0]
+        if event_type == COMMAND_EVENT:
+            if value == 1:
+                command_runner.launch(code)
+            return
+        if not self.controller:
             return
 
         # Single pass: partition events and detect mouse-mixing.
@@ -283,7 +294,7 @@ class TuxBoxBase(ABC):
 
     def _release_modifier_base_action(self, control_name):
         for event_type, code, value in self.modifier_base_actions[control_name]:
-            if value == 1:
+            if value == 1 and event_type != COMMAND_EVENT:
                 self.controller.write(event_type, code, 0)
         self.controller.syn()
         self.base_action_active.discard(control_name)
@@ -482,7 +493,7 @@ class TuxBoxBase(ABC):
                 if is_press:
                     self._on_release_pending[control_name] = [
                         (t, c, v) for t, c, v in mapping
-                        if (t == e.EV_KEY and v == 1) or t == e.EV_REL
+                        if (t == e.EV_KEY and v == 1) or t in (e.EV_REL, COMMAND_EVENT)
                     ]
                 elif control_name in self._on_release_pending:
                     self._tap_on_release(control_name, self._on_release_pending.pop(control_name))

@@ -353,6 +353,8 @@ scroll_down = REL_WHEEL:-1
 
 ## Action Formats
 
+See [command actions](COMMAND_ACTIONS.md) for program and script bindings.
+
 ### Single Key
 
 ```ini

@@ -10,6 +10,8 @@
 
 Linux driver for the TourBox Lite, Neo, Elite and Elite Plus by TourBox Tech Inc. Connects via **USB** or **Bluetooth LE** with button response so seamless, you'll forget it's not the official driver.
 
+[Run programs and scripts with TourBox controls](docs/COMMAND_ACTIONS.md).
+
 ## Device Compatibility
 
 | Device | Connection | Haptics | Notes |

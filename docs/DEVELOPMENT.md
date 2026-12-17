@@ -739,6 +739,8 @@ TUXBOX_TEST_ECODES=runtime ./venv/bin/python -m pytest
 
 The tests check that every supported key, mouse button and scroll action survives being saved and reloaded. New entries in `KEY_NAMES` and `REL_NAMES` are covered automatically. evdev's two ecodes modules list names that share a code in different orders, so run the tests with both (evdev 1.8.0 or newer). They need no TourBox or display, and use a temporary home directory so your own configuration isn't touched.
 
+See [Running programs and scripts](COMMAND_ACTIONS.md) for command binding syntax and behavior.
+
 GitHub Actions runs them on every push to `master` and on every pull request (`.github/workflows/tests.yml`).
 
 ### Manual Testing Checklist
