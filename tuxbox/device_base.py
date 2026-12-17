@@ -59,17 +59,6 @@ HOLDABLE_BUTTONS = {
 }
 
 
-def _combo_release_events(events):
-    """Release pressed keys and mouse buttons while replaying relative events."""
-    releases = []
-    for event_type, code, value in events:
-        if event_type == e.EV_KEY and value == 1:
-            releases.append((event_type, code, 0))
-        else:
-            releases.append((event_type, code, value))
-    return releases
-
-
 def _describe_events(events):
     parts = []
     for event_type, code, value in events:
@@ -460,7 +449,9 @@ class TuxBoxBase(ABC):
                 self._tap_events(events)
                 return
             if not is_press and control_name in self.active_combo_events:
-                events = _combo_release_events(self.active_combo_events.pop(control_name))
+                # Scrolls already happened on press, so only keys need releasing.
+                events = [(t, c, 0) for t, c, v in self.active_combo_events.pop(control_name)
+                          if t == e.EV_KEY and v == 1]
                 if events:
                     logger.info("Combo release: %s -> %s", control_name, _describe_events(events))
                 self._send_events(events)

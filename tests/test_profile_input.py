@@ -51,6 +51,23 @@ def test_late_modifier_does_not_steal_release(driver, on_release):
     ]
 
 
+@pytest.mark.parametrize('modifier_released_first', [False, True])
+@pytest.mark.parametrize('on_release', [False, True])
+def test_button_combo_scrolls_once(driver, on_release, modifier_released_first):
+    driver.modifier_buttons = {'side'}
+    driver.modifier_mappings = {('side', 'c1'): parse_action('KEY_LEFTCTRL+REL_WHEEL:1')}
+    if on_release:
+        driver.current_profile.on_release_controls.add('c1')
+
+    send(driver, 'side')
+    send(driver, 'c1')
+    for control in ('side', 'c1') if modifier_released_first else ('c1', 'side'):
+        send(driver, control, False)
+    assert [call.args for call in driver.controller.write.call_args_list] == [
+        (e.EV_KEY, e.KEY_LEFTCTRL, 1), (e.EV_REL, e.REL_WHEEL, 1), (e.EV_KEY, e.KEY_LEFTCTRL, 0),
+    ]
+
+
 @pytest.mark.parametrize('on_release', [False, True])
 def test_keyboard_double_press_releases_both_keys(driver, on_release):
     driver.current_profile.double_press_actions = {'c1': 'KEY_B'}
