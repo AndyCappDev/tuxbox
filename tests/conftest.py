@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 from importlib.metadata import version
+from unittest.mock import Mock
 
 import pytest
 
@@ -43,3 +44,23 @@ def pytest_report_header(config):
 def qapp():
     from PySide6.QtWidgets import QApplication
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    from tuxbox.device_base import TuxBoxBase
+    from tuxbox.config_loader import Profile
+
+    class Fake(TuxBoxBase):
+        async def connect(self): pass
+        async def disconnect(self): pass
+        async def run_connection(self): pass
+
+    monkeypatch.setattr('tuxbox.device_base.GracefulKiller', Mock())
+    monkeypatch.setattr('tuxbox.device_base.UInput', Mock())
+    device = Fake()
+    device.controller = Mock()
+    device.modifier_delay = 0
+    device.current_profile = Profile('test')
+    device.mapping = {}
+    return device

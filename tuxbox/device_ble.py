@@ -420,19 +420,9 @@ class TuxBoxBLE(TuxBoxBase):
         self.use_profiles = True
         logger.info(f"Loaded {len(self.profiles)} profiles")
 
-        # Find default profile
-        default_profile = next((p for p in self.profiles if p.name == 'default'), None)
-        if default_profile:
-            self.current_profile = default_profile
-            self.mapping = default_profile.mapping
-            self.capabilities = default_profile.capabilities
-            logger.info(f"Using default profile: {default_profile}")
-        else:
-            # Use first profile as default
-            self.current_profile = self.profiles[0]
-            self.mapping = self.profiles[0].mapping
-            self.capabilities = self.profiles[0].capabilities
-            logger.warning(f"No 'default' profile found, using '{self.profiles[0].name}' as fallback")
+        initial_profile = next((p for p in self.profiles if p.name == 'default'), self.profiles[0])
+        if initial_profile.name != 'default':
+            logger.warning("No 'default' profile found, using '%s' as fallback", initial_profile.name)
 
         # Initialize window monitor
         self.window_monitor = WindowMonitor()
@@ -442,8 +432,7 @@ class TuxBoxBLE(TuxBoxBase):
         p = pathlib.Path(self.pidfile)
         p.write_text(pid)
 
-        # Create virtual input device (persists across reconnections)
-        self.create_virtual_device()
+        self.switch_profile(initial_profile)
 
         # Start window monitoring if using profiles
         monitor_task = None

@@ -14,11 +14,11 @@ from evdev import ecodes as e
 
 from tuxbox.config_loader import (
     get_config_path, BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME,
-    Profile, create_button_mapping
+    DEFAULT_MAPPINGS_PATH, Profile, create_button_mapping
 )
 from tuxbox.haptic import HapticStrength, HapticSpeed
 from tuxbox.profile_io import (
-    has_profiles_dir, save_profile_to_file, get_profile_filepath,
+    create_initial_config, has_profiles_dir, save_profile_to_file, get_profile_filepath,
     delete_profile_file, rename_profile_file, profile_exists
 )
 
@@ -30,7 +30,7 @@ def _using_new_format() -> bool:
     return has_profiles_dir()
 
 
-def _apply_modifications_to_profile(profile: Profile, modifications: Dict[str, str]) -> None:
+def _apply_modifications_to_profile(profile: Profile, modifications: Optional[Dict[str, str]]) -> None:
     """Apply control mapping modifications to profile.mapping
 
     Converts control_name -> action_string to the internal hex code -> events
@@ -723,6 +723,34 @@ def save_haptic_config(profile: Profile) -> bool:
         return False
 
 
+def save_profile_changes(profile, original_name, mappings, *, modifiers_changed, comments_changed):
+    """Write the complete profile once. Legacy configs need separate section updates."""
+    # A fresh checkout can be running from the bundled, read-only defaults.
+    if not _using_new_format() and get_config_path() == DEFAULT_MAPPINGS_PATH:
+        success, message = create_initial_config()
+        if not success:
+            logger.error("Could not initialize user profiles: %s", message)
+            return False
+
+    if not profile_exists_in_config(original_name):
+        return create_new_profile(profile, mappings)
+
+    old_name = original_name if original_name != profile.name else None
+    if _using_new_format():
+        _apply_modifications_to_profile(profile, mappings)
+        return save_profile_metadata(profile, old_name)
+
+    if not save_profile_metadata(profile, old_name):
+        return False
+    if modifiers_changed and not save_modifier_config(profile):
+        return False
+    if mappings and not save_profile(profile, mappings):
+        return False
+    if comments_changed and not save_mapping_comments(profile):
+        return False
+    return save_haptic_config(profile)
+
+
 def save_profile_metadata(profile: Profile, old_name: Optional[str] = None) -> bool:
     """Save profile metadata changes (name, window matching rules)
 
@@ -912,17 +940,19 @@ def profile_exists_in_config(profile_name: str) -> bool:
         return False
 
 
-def create_new_profile(profile: Profile) -> bool:
+def create_new_profile(profile: Profile, modifications: Optional[Dict[str, str]] = None) -> bool:
     """Create a new profile in the config file or profiles directory
 
     Args:
         profile: Profile object to add
+        modifications: Pending control mappings to save with the new profile
 
     Returns:
         True if creation succeeded, False otherwise
     """
     # Use new format if profiles directory exists
     if _using_new_format():
+        _apply_modifications_to_profile(profile, modifications)
         filepath = get_profile_filepath(profile.name)
         return save_profile_to_file(profile, filepath)
 
@@ -953,7 +983,7 @@ def create_new_profile(profile: Profile) -> bool:
             lines.append(f"window_class = {profile.window_class}\n")
 
         # Add control mappings
-        actions = get_profile_actions(profile, None)
+        actions = get_profile_actions(profile, modifications)
         for control_name, action_str in actions.items():
             # Skip controls set to "none" for new profiles
             if action_str.lower() != "none":
