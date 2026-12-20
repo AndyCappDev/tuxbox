@@ -1,7 +1,7 @@
 # TuxBox Configuration GUI - User Guide
 
-**Version:** 3.9.1
-**Last Updated:** 2026-11-28
+**Version:** 3.10.0
+**Last Updated:** 2026-12-20
 
 ## Table of Contents
 
