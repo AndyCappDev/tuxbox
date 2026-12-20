@@ -33,6 +33,7 @@ The TuxBox Configuration GUI is a graphical application that lets you configure 
 - **Press physical buttons** on your TourBox to instantly select controls for editing
 - **Create over 250 unique key combinations per profile** using modifier buttons
 - **Assign double-press actions** to buttons for even more shortcuts
+- **Run programs and scripts** from any control
 - **Create application-specific profiles** that automatically switch based on the active window
 - **Import and export profiles** to share with other users
 - **Configure haptic feedback** for rotary controls (knob, scroll wheel, dial)
@@ -382,10 +383,13 @@ The exported file contains all profile settings:
 
 1. **Click the Import button** (or use **File > Import Profile...**)
 2. **Select a `.profile` file** to import
-3. **Handle name conflicts** (if any):
-   - **Replace** - Delete existing profile and import the new one
+3. **Confirm command bindings** (if any): if the profile runs programs ([Run command](#3-run-command) actions), you'll see an **Import Command Bindings** warning. Click **OK** only if you trust where the file came from. **Cancel** imports nothing.
+4. **Handle name conflicts** (if any):
+   - **Replace** - Overwrite the existing profile with the imported one (the default profile can't be replaced, so rename instead)
    - **Rename** - Give the imported profile a new name
-4. **The profile appears** in your Profiles panel
+5. **The profile appears** in your Profiles panel
+
+A profile with a malformed command is refused, and the error names the setting to fix.
 
 ### Configuration Migration
 
@@ -504,7 +508,34 @@ Simulate mouse actions including scrolling and button clicks, with optional modi
 - Map **Ctrl+Left Click** for multi-select in file managers and list views
 - Map **Shift+Left Click** for range selection
 
-#### 3. [Run command](COMMAND_ACTIONS.md)
+#### 3. Run command
+
+Start a program or script. Type the program and its arguments in the **Run command** field, as you would in a terminal:
+
+```text
+konsole
+/home/alice/bin/toggle-recording "argument with spaces"
+sh -c 'date >> /home/alice/presses.txt'
+```
+
+- **Quote arguments that contain spaces.** Single and double quotes both work.
+- **There's no shell.** Pipes (`|`), redirects (`>`), `&&`, `~` and variables like `$HOME` reach the program as plain text. Put them in a script, or run `sh -c '...'` as in the last example.
+- **Use full paths** for scripts and for programs outside the driver's PATH. A script needs a first line such as `#!/bin/sh` and execute permission (`chmod +x`).
+- **It runs as your user,** in your home folder, without a terminal, so you won't see its output. Launch failures and non-zero exit codes appear in the driver log (`journalctl --user -u tuxbox`).
+- **A command is the whole action.** It can't be combined with keys. To do several things, put them in a script.
+- **Only bind commands you trust.**
+
+If the field can't be read (for example, a quote is left open), **Apply** shows an "Invalid command" message and nothing changes.
+
+**When it runs:**
+- Buttons launch on press, or on release when **Activate on release** is ticked
+- The knob, dial and scroll wheel launch once per click of rotation, so a fast spin starts many copies
+- A modifier button with a command as its base action launches only when tapped alone (see [Auto-Enable for Modifier Buttons](#auto-enable-for-modifier-buttons))
+- Programs you start keep running when the profile switches and, on systemd systems, when the driver restarts
+
+Run command is also available for modifier combinations and double-press actions. The Controls Configuration table shows the action as `COMMAND:["program", "argument"]`, the format stored in the profile file.
+
+See [Running programs and scripts](COMMAND_ACTIONS.md) for hand-editing profile files, running the driver through `sudo`, and how launches are limited.
 
 #### 4. None (Unmapped)
 
@@ -589,6 +620,8 @@ However, the **click actions** (scroll_click, knob_click, dial_click) **can** be
 6. Click **"Save"** (Ctrl+S) to write to config file (You must save any changes to make them permanent and to test your mappings)
 
 **Result:** Now when you hold the "side" button and press "top", it sends Ctrl+C!
+
+A combination can also be a **Mouse** action or a **Run command** action (see [Action Types](#action-types)).
 
 ### Editing and Deleting Combinations
 
@@ -780,6 +813,8 @@ All **14 physical buttons** can have double-press actions:
 
 **Result:** The Controls Configuration table now shows "Super (2x: Ctrl+Alt+T)" indicating both the single-press and double-press actions!
 
+The dialog also offers **Mouse** and **Run command** actions. The Double-Press Action section is available when the button's own action is Keyboard or Run command.
+
 ### Clearing a Double-Press Action
 
 To remove a double-press action and keep only the single-press:
@@ -932,6 +967,8 @@ When you add a combo to a button (making it a modifier), the **"Activate on rele
 - Adding first combo -> checkbox auto-enables
 - User unchecks manually -> choice is remembered, won't auto-enable again
 - Removing all combos -> checkbox stays as-is (you may want on-release for other reasons)
+
+**Exception: a command as the base action.** If a modifier's base action is a [Run command](#3-run-command) action, clicking **Apply** always ticks the checkbox again, even if you unchecked it. A key can be released when a combo follows, but a program that has started can't be taken back. On release, the command runs when you tap the modifier alone and is skipped when you use a combination.
 
 ### Manually Configuring Activate on Release
 
@@ -1779,6 +1816,7 @@ The GUI preserves comments and formatting when saving!
 ### Action Types
 - **Keyboard** - Key combos (Ctrl+C, Alt+F4, etc.)
 - **Mouse** - Scroll up/down/left/right, left/right/middle click
+- **Run command** - Start a program or script
 - **None** - Disable control
 
 ### Profile Management
@@ -1802,10 +1840,11 @@ The GUI preserves comments and formatting when saving!
 **Importing a Profile:**
 1. Click **Import** button or use **File > Import Profile...**
 2. Select a `.profile` file
-3. If a profile with the same name exists, you can:
+3. If the profile runs programs, confirm that you trust it
+4. If a profile with the same name exists, you can:
    - **Replace** the existing profile
    - **Rename** the imported profile
-4. The imported profile appears in your list
+5. The imported profile appears in your list
 
 ### Testing
 1. Click "Save"
