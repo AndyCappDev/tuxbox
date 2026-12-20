@@ -10,11 +10,11 @@ import logging
 import shutil
 from typing import Dict, Optional
 from datetime import datetime
-from evdev import ecodes as e
 
+from tuxbox.command_action import redact_command
 from tuxbox.config_loader import (
-    get_config_path, BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME,
-    DEFAULT_MAPPINGS_PATH, Profile, create_button_mapping
+    BUTTON_CODES, DEFAULT_MAPPINGS_PATH, Profile, create_button_mapping,
+    events_to_action_string, get_config_path
 )
 from tuxbox.haptic import HapticStrength, HapticSpeed
 from tuxbox.profile_io import (
@@ -58,6 +58,7 @@ def _apply_modifications_to_profile(profile: Profile, modifications: Optional[Di
 
         press_code, release_code = codes
         is_rotary = control_name in ROTARY_CONTROLS
+        profile.invalid_command_mappings.pop(control_name, None)
 
         # Handle "none" or empty action
         if not action_str or action_str.lower() == 'none':
@@ -90,30 +91,6 @@ ALL_CONTROLS = [
     'knob_cw', 'knob_ccw', 'knob_click',
     'dial_cw', 'dial_ccw', 'dial_click',
 ]
-
-
-def events_to_action_string(events) -> str:
-    """Convert event list to config action string
-
-    Args:
-        events: List of (event_type, event_code, value) tuples
-
-    Returns:
-        Action string like 'KEY_LEFTCTRL+KEY_C' or 'KEY_LEFTCTRL+REL_WHEEL:1'
-    """
-    if not events:
-        return "none"
-
-    parts = []
-    for event_type, event_code, value in events:
-        if event_type == e.EV_KEY and value == 1:  # Key press or mouse button
-            if event_code in KEY_CODE_TO_NAME:
-                parts.append(KEY_CODE_TO_NAME[event_code])
-        elif event_type == e.EV_REL:  # Relative movement
-            if event_code in REL_CODE_TO_NAME:
-                parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
-
-    return "+".join(parts) if parts else "none"
 
 
 def get_profile_actions(profile: Profile, modifications: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -256,7 +233,7 @@ def save_profile(profile: Profile, modifications: Dict[str, str]) -> bool:
                         indent = len(line) - len(line.lstrip())
                         lines[i] = ' ' * indent + f"{control_name} = {action_str}\n"
                         found = True
-                        logger.debug(f"Updated {control_name} = {action_str}")
+                        logger.debug("Updated %s = %s", control_name, redact_command(action_str))
                         break
 
             if not found:
@@ -271,7 +248,7 @@ def save_profile(profile: Profile, modifications: Dict[str, str]) -> bool:
 
                 # Add the new control mapping
                 lines.insert(insert_pos, f"{control_name} = {action_str}\n")
-                logger.debug(f"Added new control: {control_name} = {action_str}")
+                logger.debug("Added new control: %s = %s", control_name, redact_command(action_str))
                 section_end += 1  # Adjust section end since we inserted a line
 
         # Ensure there's a blank line before next section
@@ -427,14 +404,14 @@ def save_modifier_config(profile: Profile) -> bool:
         for modifier_name in sorted(profile.modifier_base_actions.keys()):
             action_str = profile.modifier_base_actions[modifier_name]
             lines.insert(insert_pos, f"{modifier_name}.base_action = {action_str}\n")
-            logger.debug(f"Added base action: {modifier_name}.base_action = {action_str}")
+            logger.debug("Added base action: %s = %s", modifier_name, redact_command(action_str))
             insert_pos += 1
             section_end += 1
 
         # Add combos (maintain insertion order - don't sort)
         for (modifier_name, control_name), action_str in profile.modifier_mappings.items():
             lines.insert(insert_pos, f"{modifier_name}.{control_name} = {action_str}\n")
-            logger.debug(f"Added combo: {modifier_name}.{control_name} = {action_str}")
+            logger.debug("Added combo: %s.%s = %s", modifier_name, control_name, redact_command(action_str))
             insert_pos += 1
             section_end += 1
 

@@ -19,14 +19,14 @@ from .driver_manager import DriverManager
 from .control_editor import DIAL_DISPLAY_NAMES, ControlEditor, ROTARY_TO_DIAL
 from .config_writer import cleanup_old_backups, save_profile_changes
 from .keymap_util import get_system_display_hints
+from tuxbox.command_action import PREFIX, redact_command
 from tuxbox.i18n import _, active_language, setup as setup_i18n
 
 # Import from existing driver code
 from tuxbox.config_loader import (
-    load_profiles, load_device_config, load_gui_config, DEFAULT_CONTROLLER_MODEL
+    BUTTON_CODES, DEFAULT_CONTROLLER_MODEL, events_to_action_string,
+    load_profiles, load_device_config, load_gui_config
 )
-from evdev import ecodes as e
-
 
 logger = logging.getLogger(__name__)
 
@@ -448,8 +448,10 @@ class TuxBoxConfigWindow(QMainWindow):
         if control_name in self.current_profile.modifier_buttons:
             return self.current_profile.modifier_base_actions.get(control_name, "")
 
+        if control_name in self.current_profile.invalid_command_mappings:
+            return self.current_profile.invalid_command_mappings[control_name]
+
         # Regular controls: reverse the hex-code mapping back to action string
-        from tuxbox.config_loader import BUTTON_CODES, KEY_CODE_TO_NAME, REL_CODE_TO_NAME
         if control_name not in BUTTON_CODES:
             return ""
 
@@ -458,20 +460,7 @@ class TuxBoxConfigWindow(QMainWindow):
             return ""
 
         press_code = bytes([codes[0]])
-        events = self.current_profile.mapping.get(press_code, [])
-        if not events:
-            return ""
-
-        parts = []
-        for event_type, event_code, value in events:
-            if event_type == e.EV_KEY and value == 1:
-                if event_code in KEY_CODE_TO_NAME:
-                    parts.append(KEY_CODE_TO_NAME[event_code])
-            elif event_type == e.EV_REL:
-                if event_code in REL_CODE_TO_NAME:
-                    parts.append(f"{REL_CODE_TO_NAME[event_code]}:{value}")
-
-        return "+".join(parts) if parts else ""
+        return events_to_action_string(self.current_profile.mapping.get(press_code), empty="")
 
     def _on_control_selected(self, control_name: str):
         """Handle control selection from list
@@ -553,7 +542,7 @@ class TuxBoxConfigWindow(QMainWindow):
             control_name: Name of the control
             action_str: New action string
         """
-        logger.info(f"Action changed: {control_name} -> {action_str}")
+        logger.info("Action changed: %s -> %s", control_name, redact_command(action_str))
 
         # Track the modification
         self.modified_mappings[control_name] = action_str
@@ -616,7 +605,8 @@ class TuxBoxConfigWindow(QMainWindow):
         if not self.current_profile:
             return
 
-        logger.info(f"Double-press action changed: {control_name} -> {action_str or '(none)'}")
+        logger.info("Double-press action changed: %s -> %s",
+                    control_name, redact_command(action_str) or "(none)")
 
         # Update the profile directly
         if action_str:
@@ -636,15 +626,10 @@ class TuxBoxConfigWindow(QMainWindow):
             if item and item.data(Qt.UserRole) == control_name:
                 action_item = self.controls_list.table.item(row, 1)
                 if action_item:
-                    # Get the base action (from modified_mappings or current display)
-                    base_action = action_item.text()
-                    # Remove any existing double-press suffix
-                    if " (2×:" in base_action:
-                        base_action = base_action.split(" (2×:")[0]
-                    # Add new double-press suffix if action exists
+                    hints = get_system_display_hints()
+                    base_action = self._action_to_readable(self._get_raw_action_string(control_name), hints)
                     if action_str:
-                        dp_hints = get_system_display_hints()
-                        dp_readable = self._action_to_readable(action_str, dp_hints)
+                        dp_readable = self._action_to_readable(action_str, hints)
                         action_item.setText(f"{base_action} (2×: {dp_readable})")
                     else:
                         action_item.setText(base_action)
@@ -998,6 +983,8 @@ class TuxBoxConfigWindow(QMainWindow):
         """
         if not action_str or action_str == "none" or action_str == "(none)":
             return _("(unmapped)")
+        if action_str.startswith(PREFIX):
+            return action_str
 
         # Handle simple mouse actions (no modifiers)
         if action_str.startswith("REL_WHEEL:") and "+" not in action_str:
